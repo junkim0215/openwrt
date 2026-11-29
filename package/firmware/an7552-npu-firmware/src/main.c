@@ -92,7 +92,7 @@ __attribute__((noinline, noreturn)) static void core0_loop(volatile uint32_t *st
 		PROF_TICK(prof, 0);
 		park_check(0);
 		state[1] = ++heartbeat;
-		PROF(prof, 1, native_txfree(0); native_txfree(1));
+		PROF(prof, 1, native_txfree_service(0); native_txfree_service(1));
 		/* Replay service, then at most UP_FRONT_BUDGET upload frames,
 		 * then download. The front half never reads the station
 		 * table, so it also runs during a station quiesce and an RRO

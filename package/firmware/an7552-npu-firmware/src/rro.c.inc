@@ -61,14 +61,6 @@ __attribute__((noinline)) static void st_load(void)
 #endif
 }
 
-/* Buffers one call may hand back to the radio. When the upload pipeline is
- * saturated every call also takes a full batch of frames, so a budget equal
- * to the batch only ever replaces what was just consumed and a ring that
- * dipped stays low (the 5 GHz ring sat at 300-700 of 1535 buffers with 3000
- * free ones in the pool).
- */
-#define RX_REFILL_BUDGET 256U
-
 static void native_rx_refill(uint32_t band)
 {
 	volatile uint32_t *q =
@@ -84,7 +76,7 @@ static void native_rx_refill(uint32_t band)
 		q[6] = 1;
 		return;
 	}
-	for (uint32_t budget = 0; budget < RX_REFILL_BUDGET; budget++) {
+	for (uint32_t budget = 0; budget < 32; budget++) {
 		volatile uint32_t *descriptor;
 		uint32_t token, next = (producer + 1) % AN7552_RX_RING_COUNT;
 

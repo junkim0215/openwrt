@@ -60,8 +60,7 @@ static int txfree_walk(volatile uint8_t *packet, uint32_t length,
 	return 0;
 }
 
-/* Returns 1 if an event was handed to Linux, 0 if there was nothing to do. */
-static uint32_t native_txfree(uint32_t band)
+static void native_txfree(uint32_t band)
 {
 	volatile uint32_t *q =
 		(void *)(uintptr_t)(AN7552_NPU_BASE + AN7552_TXFREE_CONTROL +
@@ -74,15 +73,15 @@ static uint32_t native_txfree(uint32_t band)
 
 	if (!q[4]) {
 		q[5] = 0;
-		return 0;
+		return;
 	}
 	q[5] = 1;
 	if (q[6])
-		return 0;
+		return;
 	index = q[12];
 	producer = q[2];
 	if (producer == q[15])
-		return 0;
+		return;
 	descriptor =
 		(void *)(uintptr_t)(((hardware & 0x3fffffff) | 0x40000000) +
 				    index * 16);
@@ -91,7 +90,7 @@ static uint32_t native_txfree(uint32_t band)
 	 */
 	info = descriptor[1];
 	if (!(info & (1U << 31)) || index == read32(q[3] + 12))
-		return 0;
+		return;
 	barrier();
 	length = (info >> 16) & 16383;
 	address = descriptor[0];
@@ -101,7 +100,7 @@ static uint32_t native_txfree(uint32_t band)
 	    address != AN7552_TXFREE_BUFFER_HOST + band * 0x100000 +
 			       index * 2048) {
 		q[6] = 6;
-		return 0;
+		return;
 	}
 	host = (void *)(uintptr_t)(((q[0] & 0x3fffffff) | 0x40000000) +
 				   producer * 16);
@@ -109,7 +108,7 @@ static uint32_t native_txfree(uint32_t band)
 	if ((host[1] & (1U << 31)) || capacity < length ||
 	    host[0] < 0x80000000 || host[0] > 0xa0000000 - length) {
 		q[6] = 7;
-		return 0;
+		return;
 	}
 	packet = (void *)(uintptr_t)((address & 0x3fffffff) | 0x40000000);
 	/* One uncached pass into the (cached) stack; walk and copy from there. */
@@ -123,7 +122,7 @@ static uint32_t native_txfree(uint32_t band)
 	}
 	if (result) {
 		q[6] = result;
-		return 0;
+		return;
 	}
 	/* Preserve host completions and station statistics for the normal driver. */
 	destination = (void *)(uintptr_t)((host[0] & 0x3fffffff) | 0x40000000);
@@ -148,19 +147,4 @@ static uint32_t native_txfree(uint32_t band)
 	barrier();
 	*(volatile uint32_t *)(uintptr_t)(q[3] + 8) = index;
 	q[12] = (index + 1) % AN7552_TXFREE_COUNT;
-	return 1;
-}
-
-/* Events one core 0 pass takes per band. A pass that also receives a full
- * batch of upload frames is slow, and with one event per pass the radio
- * ring stayed full (450 of 511 events waiting at the median under a
- * saturated upload).
- */
-#define TXFREE_BUDGET 8U
-
-__attribute__((unused)) static void native_txfree_service(uint32_t band)
-{
-	for (uint32_t n = 0; n < TXFREE_BUDGET; n++)
-		if (!native_txfree(band))
-			break;
 }

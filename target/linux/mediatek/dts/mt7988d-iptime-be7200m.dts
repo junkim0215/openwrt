@@ -190,11 +190,7 @@
 	pinctrl-0 = <&i2p5gbe_led0_pins>;
 };
 
-/*
- * RTL8372N uplink. The switch itself is not described here on purpose:
- * U-Boot has already brought it up, and v1 checks whether that state
- * survives into Linux.
- */
+/* RTL8372N uplink (switch port 3) */
 &gmac2 {
 	openwrt,netdev-name = "eth2";
 	phy-mode = "10gbase-r";
@@ -207,6 +203,90 @@
 		speed = <10000>;
 		full-duplex;
 		pause;
+	};
+};
+
+/*
+ * The switch is not reset here: the driver has no internal PHY patch, so the
+ * one loaded by U-Boot has to be kept.
+ */
+&mdio_bus {
+	clock-frequency = <10500000>;
+
+	switch@1d {
+		compatible = "realtek,rtl8372n";
+		reg = <29>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@3 {
+				reg = <3>;
+				ethernet = <&gmac2>;
+				phy-mode = "10gbase-r";
+				dsa-tag-protocol = "mxl862xx-8021q";
+
+				fixed-link {
+					speed = <10000>;
+					full-duplex;
+					pause;
+				};
+			};
+
+			port@4 {
+				reg = <4>;
+				label = "lan1";
+				phy-mode = "internal";
+				phy-handle = <&swphy4>;
+			};
+
+			port@5 {
+				reg = <5>;
+				label = "lan2";
+				phy-mode = "internal";
+				phy-handle = <&swphy5>;
+			};
+
+			port@6 {
+				reg = <6>;
+				label = "lan3";
+				phy-mode = "internal";
+				phy-handle = <&swphy6>;
+			};
+
+			port@7 {
+				reg = <7>;
+				label = "lan4";
+				phy-mode = "internal";
+				phy-handle = <&swphy7>;
+			};
+		};
+
+		mdio {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			swphy4: ethernet-phy@4 {
+				compatible = "ethernet-phy-ieee802.3-c45";
+				reg = <4>;
+			};
+
+			swphy5: ethernet-phy@5 {
+				compatible = "ethernet-phy-ieee802.3-c45";
+				reg = <5>;
+			};
+
+			swphy6: ethernet-phy@6 {
+				compatible = "ethernet-phy-ieee802.3-c45";
+				reg = <6>;
+			};
+
+			swphy7: ethernet-phy@7 {
+				compatible = "ethernet-phy-ieee802.3-c45";
+				reg = <7>;
+			};
+		};
 	};
 };
 

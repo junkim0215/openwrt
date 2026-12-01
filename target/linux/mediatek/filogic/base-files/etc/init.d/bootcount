@@ -5,7 +5,13 @@ START=99
 
 boot() {
 	case $(board_name) in
-	iptime,be5100p)
+	iptime,be5100p|\
+	iptime,be7200m)
+		# Do not touch the environment when booted from RAM
+		. /lib/upgrade/common.sh
+		[ "$(board_name)" = "iptime,be7200m" ] &&
+		[ "$(rootfs_type)" = "tmpfs" ] &&
+			return 0
 		# U-Boot counts warm boots in a register that only the vendor
 		# kernel resets and marks a slot invalid after three. Clear the
 		# marks, so that it keeps switching between the two identical

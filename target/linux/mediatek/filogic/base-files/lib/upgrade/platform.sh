@@ -359,6 +359,7 @@ platform_do_upgrade() {
 		nand_do_upgrade "$1"
 		;;
 	iptime,be5100p|\
+	iptime,be7200m|\
 	ltc,vl7m19k)
 		mtk_dual_boot_flash_both_slots "$1"
 		# clear any marker the bootloader set after failing to verify

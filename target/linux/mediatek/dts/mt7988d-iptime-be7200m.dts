@@ -102,10 +102,9 @@
 		spi-tx-bus-width = <4>;
 		spi-rx-bus-width = <4>;
 
-		/*
-		 * v1 (backup image): NMBM is left out on purpose. It may remap
-		 * blocks on reads, which writes below the read-only partitions.
-		 */
+		mediatek,nmbm;
+		mediatek,bmt-max-ratio = <1>;
+		mediatek,bmt-max-reserved-blocks = <64>;
 
 		partitions {
 			compatible = "fixed-partitions";
@@ -118,11 +117,9 @@
 				read-only;
 			};
 
-			/* v1: read-only until the backup is taken */
 			partition@100000 {
 				label = "u-boot-env";
 				reg = <0x100000 0x80000>;
-				read-only;
 			};
 
 			partition@180000 {
@@ -153,22 +150,10 @@
 				read-only;
 			};
 
-			/*
-			 * v1 (backup image): an OpenWrt kernel patch attaches any
-			 * MTD named "ubi" on boot, even without "linux,ubi". Use
-			 * another name until the backup is taken.
-			 */
 			partition@780000 {
-				label = "stock-ubi";
+				label = "ubi";
 				reg = <0x780000 0x7080000>;
-				read-only;
-			};
-
-			/* v1 (backup image): NMBM management area, for the backup only */
-			partition@7800000 {
-				label = "nmbm-reserve";
-				reg = <0x7800000 0x800000>;
-				read-only;
+				compatible = "linux,ubi";
 			};
 		};
 	};

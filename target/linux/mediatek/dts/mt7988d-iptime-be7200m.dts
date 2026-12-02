@@ -6,3 +6,20 @@
 	model = "ipTIME BE7200M";
 	compatible = "iptime,be7200m", "mediatek,mt7988d";
 };
+
+/* LAN ports, in the order printed on the case */
+&rtl8372n_port4 {
+	label = "lan1";
+};
+
+&rtl8372n_port5 {
+	label = "lan2";
+};
+
+&rtl8372n_port6 {
+	label = "lan3";
+};
+
+&rtl8372n_port7 {
+	label = "lan4";
+};

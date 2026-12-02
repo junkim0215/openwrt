@@ -7,7 +7,10 @@
 	compatible = "iptime,be7208m", "mediatek,mt7988d";
 };
 
-/* Four more LAN ports on the internal switch */
+/*
+ * Four more LAN ports on the internal switch. On the case they are LAN 1-4,
+ * left of the four RTL8372N ports (LAN 5-8).
+ */
 &gmac0 {
 	status = "okay";
 
@@ -22,19 +25,19 @@
 
 	ports {
 		port@0 {
-			label = "lan5";
+			label = "lan1";
 		};
 
 		port@1 {
-			label = "lan6";
+			label = "lan2";
 		};
 
 		port@2 {
-			label = "lan7";
+			label = "lan3";
 		};
 
 		port@3 {
-			label = "lan8";
+			label = "lan4";
 		};
 	};
 };
@@ -42,6 +45,22 @@
 /* The RTL8372N is a second DSA tree */
 &rtl8372n {
 	dsa,member = <1 0>;
+};
+
+&rtl8372n_port4 {
+	label = "lan5";
+};
+
+&rtl8372n_port5 {
+	label = "lan6";
+};
+
+&rtl8372n_port6 {
+	label = "lan7";
+};
+
+&rtl8372n_port7 {
+	label = "lan8";
 };
 
 &gsw_phy0 {

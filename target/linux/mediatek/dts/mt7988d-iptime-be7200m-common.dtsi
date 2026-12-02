@@ -224,30 +224,26 @@
 				};
 			};
 
-			port@4 {
+			rtl8372n_port4: port@4 {
 				reg = <4>;
-				label = "lan1";
 				phy-mode = "internal";
 				phy-handle = <&swphy4>;
 			};
 
-			port@5 {
+			rtl8372n_port5: port@5 {
 				reg = <5>;
-				label = "lan2";
 				phy-mode = "internal";
 				phy-handle = <&swphy5>;
 			};
 
-			port@6 {
+			rtl8372n_port6: port@6 {
 				reg = <6>;
-				label = "lan3";
 				phy-mode = "internal";
 				phy-handle = <&swphy6>;
 			};
 
-			port@7 {
+			rtl8372n_port7: port@7 {
 				reg = <7>;
-				label = "lan4";
 				phy-mode = "internal";
 				phy-handle = <&swphy7>;
 			};

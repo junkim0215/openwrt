@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+
+#include "mt7988d-iptime-be7200m-common.dtsi"
+
+/ {
+	model = "ipTIME BE7208M";
+	compatible = "iptime,be7208m", "mediatek,mt7988d";
+};
+
+/* Four more LAN ports on the internal switch */
+&gmac0 {
+	status = "okay";
+
+	nvmem-cell-names = "mac-address";
+	nvmem-cells = <&macaddr_factory_4 3>;
+};
+
+&switch {
+	status = "okay";
+
+	dsa,member = <0 0>;
+
+	ports {
+		port@0 {
+			label = "lan5";
+		};
+
+		port@1 {
+			label = "lan6";
+		};
+
+		port@2 {
+			label = "lan7";
+		};
+
+		port@3 {
+			label = "lan8";
+		};
+	};
+};
+
+/* The RTL8372N is a second DSA tree */
+&rtl8372n {
+	dsa,member = <1 0>;
+};
+
+&gsw_phy0 {
+	pinctrl-names = "gbe-led";
+	pinctrl-0 = <&gbe0_led0_pins>;
+};
+
+&gsw_phy1 {
+	pinctrl-names = "gbe-led";
+	pinctrl-0 = <&gbe1_led0_pins>;
+};
+
+&gsw_phy2 {
+	pinctrl-names = "gbe-led";
+	pinctrl-0 = <&gbe2_led0_pins>;
+};
+
+&gsw_phy3 {
+	pinctrl-names = "gbe-led";
+	pinctrl-0 = <&gbe3_led0_pins>;
+};
+
+&pio {
+	gbe0_led0_pins: gbe0-led0-pins {
+		mux {
+			function = "led";
+			groups = "gbe0_led0";
+		};
+	};
+
+	gbe1_led0_pins: gbe1-led0-pins {
+		mux {
+			function = "led";
+			groups = "gbe1_led0";
+		};
+	};
+
+	gbe2_led0_pins: gbe2-led0-pins {
+		mux {
+			function = "led";
+			groups = "gbe2_led0";
+		};
+	};
+
+	gbe3_led0_pins: gbe3-led0-pins {
+		mux {
+			function = "led";
+			groups = "gbe3_led0";
+		};
+	};
+};

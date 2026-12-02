@@ -6,10 +6,11 @@ START=99
 boot() {
 	case $(board_name) in
 	iptime,be5100p|\
-	iptime,be7200m)
+	iptime,be7200m|\
+	iptime,be7208m)
 		# Do not touch the environment when booted from RAM
 		. /lib/upgrade/common.sh
-		[ "$(board_name)" = "iptime,be7200m" ] &&
+		[ "$(board_name)" != "iptime,be5100p" ] &&
 		[ "$(rootfs_type)" = "tmpfs" ] &&
 			return 0
 		# U-Boot counts warm boots in a register that only the vendor

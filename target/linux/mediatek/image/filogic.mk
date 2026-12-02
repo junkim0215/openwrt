@@ -2420,10 +2420,8 @@ endif
 endef
 TARGET_DEVICES += iptime_be5100p
 
-define Device/iptime_be7200m
+define Device/iptime_be7200m-common
   DEVICE_VENDOR := ipTIME
-  DEVICE_MODEL := BE7200M
-  DEVICE_DTS := mt7988d-iptime-be7200m
   DEVICE_DTS_DIR := ../dts
   DEVICE_PACKAGES := mt7988-2p5g-phy-firmware kmod-mt7996e \
 	kmod-mt7992-firmware kmod-usb3 kmod-rtl8372n_dsa
@@ -2437,6 +2435,12 @@ define Device/iptime_be7200m
 	fit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb with-initrd | pad-to 64k
   IMAGES := sysupgrade.bin
   IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
+endef
+
+define Device/iptime_be7200m
+  DEVICE_MODEL := BE7200M
+  DEVICE_DTS := mt7988d-iptime-be7200m
+  $(call Device/iptime_be7200m-common)
 ifeq ($(IB),)
 ifneq ($(CONFIG_TARGET_ROOTFS_INITRAMFS),)
   IMAGES += factory.bin
@@ -2447,6 +2451,21 @@ endif
 endif
 endef
 TARGET_DEVICES += iptime_be7200m
+
+define Device/iptime_be7208m
+  DEVICE_MODEL := BE7208M
+  DEVICE_DTS := mt7988d-iptime-be7208m
+  $(call Device/iptime_be7200m-common)
+ifeq ($(IB),)
+ifneq ($(CONFIG_TARGET_ROOTFS_INITRAMFS),)
+  IMAGES += factory.bin
+  IMAGE/factory.bin := append-squashfs4-fakeroot | sysupgrade-tar \
+	kernel=$$$$(BIN_DIR)/$$(KERNEL_INITRAMFS_IMAGE) rootfs=$$$$@ | \
+	append-metadata | iptime-crc32 be7208m
+endif
+endif
+endef
+TARGET_DEVICES += iptime_be7208m
 
 define Device/jcg_q30-pro
   DEVICE_VENDOR := JCG

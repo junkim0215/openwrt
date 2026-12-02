@@ -169,7 +169,8 @@ glinet,gl-mt3000)
 	ubootenv_add_uci_config "/dev/mtd1" "0x0" "0x80000" "0x20000"
 	;;
 iptime,be5100p|\
-iptime,be7200m)
+iptime,be7200m|\
+iptime,be7208m)
 	ubootenv_add_mtd "u-boot-env" "0x0" "0x4000" "0x20000"
 	;;
 jiorouter,ax6000-jidu6101|\

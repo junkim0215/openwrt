@@ -38,13 +38,6 @@
 		button-0 {
 			label = "reset";
 			linux,code = <KEY_RESTART>;
-			gpios = <&pio 13 GPIO_ACTIVE_LOW>;
-			debounce-interval = <10>;
-		};
-
-		button-1 {
-			label = "wps";
-			linux,code = <KEY_WPS_BUTTON>;
 			gpios = <&pio 14 GPIO_ACTIVE_LOW>;
 			debounce-interval = <10>;
 		};

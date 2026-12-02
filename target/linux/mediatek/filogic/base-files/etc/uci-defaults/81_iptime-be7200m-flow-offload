@@ -1,0 +1,16 @@
+. /lib/functions.sh
+
+# Routing offload: LAN <-> WAN goes through the PPE instead of the CPU.
+# Only on a router (an access point has no wan) and only when the option
+# was never set, so that a choice made in LuCI stays.
+case "$(board_name)" in
+iptime,be7200m|iptime,be7208m) ;;
+*) exit 0 ;;
+esac
+uci -q get network.wan >/dev/null || exit 0
+if [ -z "$(uci -q get firewall.@defaults[0].flow_offloading)" ]; then
+	uci set firewall.@defaults[0].flow_offloading=1
+	uci set firewall.@defaults[0].flow_offloading_hw=1
+	uci commit firewall
+fi
+exit 0

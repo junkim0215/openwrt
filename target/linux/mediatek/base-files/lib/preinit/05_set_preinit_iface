@@ -46,6 +46,10 @@ set_preinit_iface() {
 	glinet,gl-be14000)
 		ifname=lan9
 		;;
+	iptime,be7200m|\
+	iptime,be7208m)
+		ifname=lan1
+		;;
 	zyxel,wax300h)
 		ip link set eth0 up
 		ifname=uplink

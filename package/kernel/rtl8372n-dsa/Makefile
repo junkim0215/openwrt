@@ -25,7 +25,7 @@ define KernelPackage/$(PKG_NAME)
   TITLE:=Realtek RTL8372N DSA switch driver
   DEPENDS:=@TARGET_mediatek_filogic
   FILES:=$(PKG_BUILD_DIR)/src/rtl8372n_dsa.ko
-  AUTOLOAD:=$(call AutoLoad,42,rtl8372n_dsa)
+  AUTOLOAD:=$(call AutoLoad,42,rtl8372n_dsa,1)
   KCONFIG:= \
     CONFIG_NET_DSA_TAG_RTL8_4=y \
     CONFIG_NET_DSA_TAG_MXL_862XX_8021Q=y

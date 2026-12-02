@@ -2436,6 +2436,14 @@ define Device/iptime_be7200m
 	fit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb with-initrd | pad-to 64k
   IMAGES := sysupgrade.bin
   IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
+ifeq ($(IB),)
+ifneq ($(CONFIG_TARGET_ROOTFS_INITRAMFS),)
+  IMAGES += factory.bin
+  IMAGE/factory.bin := append-squashfs4-fakeroot | sysupgrade-tar \
+	kernel=$$$$(BIN_DIR)/$$(KERNEL_INITRAMFS_IMAGE) rootfs=$$$$@ | \
+	append-metadata | iptime-crc32 be7200m
+endif
+endif
 endef
 TARGET_DEVICES += iptime_be7200m
 

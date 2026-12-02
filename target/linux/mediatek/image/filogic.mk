@@ -2425,7 +2425,8 @@ define Device/iptime_be7200m
   DEVICE_MODEL := BE7200M
   DEVICE_DTS := mt7988d-iptime-be7200m
   DEVICE_DTS_DIR := ../dts
-  DEVICE_PACKAGES := mt7988-2p5g-phy-firmware kmod-usb3 kmod-rtl8372n_dsa
+  DEVICE_PACKAGES := mt7988-2p5g-phy-firmware kmod-mt7996e \
+	kmod-mt7992-firmware kmod-usb3 kmod-rtl8372n_dsa
   UBINIZE_OPTS := -E 5
   BLOCKSIZE := 128k
   PAGESIZE := 2048

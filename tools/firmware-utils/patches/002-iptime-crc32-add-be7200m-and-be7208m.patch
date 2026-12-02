@@ -1,0 +1,23 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] iptime-crc32: add be7200m and be7208m
+
+Add support for the ipTIME BE7200M and BE7208M. Their stock firmware
+header has the same layout as the one of the BE5100plus, with the
+payload at 0x38.
+
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+ src/iptime-crc32.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+--- a/src/iptime-crc32.c
++++ b/src/iptime-crc32.c
+@@ -63,6 +63,8 @@ struct board_info boards[] = {
+ 	{ .model = "ax3kse", .payload_offset = 0x38 },
+ 	{ .model = "ax3ksm", .payload_offset = 0x38 },
+ 	{ .model = "be5100p", .payload_offset = 0x38 },
++	{ .model = "be7200m", .payload_offset = 0x38 },
++	{ .model = "be7208m", .payload_offset = 0x38 },
+ 	{ /* sentinel */ }
+ };
+

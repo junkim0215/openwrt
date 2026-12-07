@@ -1,0 +1,53 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] wifi: ath12k: fix AHB tx completion IRQ for TCL ring 3
+
+ath12k_ahb_config_ext_irq() decides which tx completion interrupt goes
+into each ext IRQ group by testing the group's tx ring mask against
+BIT(tcl_to_wbm_rbm_map[j].wbm_ring_num). The rest of the driver treats
+the tx ring mask bits as TCL ring indices: the NAPI handler services
+dp->tx_ring[fls(tx_mask) - 1], and the PCI MSI setup maps WBM ring 4
+back to TCL index 3 before looking it up in the same mask.
+
+On QCN9274 and IPQ5332, TCL ring 3 completes on WBM ring 4, while the
+ring mask for group 3 is ATH12K_TX_RING_MASK_3 (0x8). For j = 3 the AHB
+check is 0x8 & BIT(4), which is false, and no other group has bit 4
+set, so "wbm2host-tx-completions-ring4" is never requested. Rings 0-2
+are unaffected because their WBM ring numbers equal the TCL index.
+
+TCL ring 3 is still selected for transmit (ring_selector is
+smp_processor_id() % max_tx_ring, so CPU 3 uses it). Its completions
+are only reaped when group 3 NAPI happens to run for one of its other
+interrupts (REO exception, WBM rx release, REO status). On IPQ5332
+this shows up as:
+
+  tx_enqueued:  0:148263 1:1290 2:6334 3:1082
+  tx_completed: 0:147888 1:1251 2:6296 3:295
+  tx_pending:   1239
+
+with tx_pending growing over time and mac80211 reporting
+"failed to flush transmit queue". The 5 GHz QCN9274 on PCI is fine
+because the MSI path already uses the TCL index.
+
+Test BIT(j) so that the tx mask selects the TCL ring, matching the
+NAPI handler and the PCI path. For j = 0-2 the result is unchanged;
+for j = 3 group 3 now requests wbm2host-tx-completions-ring4.
+
+Fixes: 6cee30f0da75 ("wifi: ath12k: add AHB driver support for IPQ5332")
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/drivers/net/wireless/ath/ath12k/ahb.c
++++ b/drivers/net/wireless/ath/ath12k/ahb.c
+@@ -584,8 +584,11 @@
+ 			       ath12k_ahb_ext_grp_napi_poll);
+ 
+ 		for (j = 0; j < DP_TCL_NUM_RING_MAX; j++) {
+-			if (ring_mask->tx[i] &
+-			    BIT(ab->hal.tcl_to_wbm_rbm_map[j].wbm_ring_num) &&
++			/* tx ring masks are indexed by TCL ring (as in the
++			 * NAPI handler and the PCI MSI mapping); the WBM
++			 * completion ring for TCL 3 is ring 4 on QCN9274/IPQ5332
++			 */
++			if (ring_mask->tx[i] & BIT(j) &&
+ 			    num_irq < ATH12K_EXT_IRQ_NUM_MAX) {
+ 				irq_grp->irqs[num_irq++] =
+ 					wbm2host_tx_completions_ring1 - j;

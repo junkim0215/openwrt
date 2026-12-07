@@ -1,0 +1,75 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] wifi: ath12k: allocate ring buffers from slab instead of page_frag
+
+Purpose: stop page_frag growth from ath12k ring buffers on 512 MB boards.
+Upstream: not submitted. Tested: Xiaomi BE6500, 117 h without a reboot
+with 5 GHz and 2.4 GHz in use.
+
+The rx refill, monitor refill and CE rx buffers come from dev_alloc_skb(),
+which carves them out of the per-CPU page_frag cache (32 KiB chunks). A
+chunk is only returned to the page allocator once every fragment in it
+has been freed, so buffers that sit on a ring for a long time pin whole
+chunks. On a 512 MB IPQ5332 board page_owner showed page_frag pages
+growing from 119 MB to 141 MB with a constant ~24k skbs, ending in OOM
+after 42 minutes of 5 GHz traffic.
+
+Allocate these buffers with alloc_skb() from the kmalloc caches instead,
+keeping the NET_SKB_PAD headroom dev_alloc_skb() used to reserve. The
+later alignment, DMA mapping and skb->dev handling are unchanged
+(dev_alloc_skb() never set skb->dev).
+
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/drivers/net/wireless/ath/ath12k/ce.c
++++ b/drivers/net/wireless/ath/ath12k/ce.c
+@@ -69,12 +69,14 @@
+ 
+ 	spin_lock_bh(&ab->ce.ce_lock);
+ 	while (pipe->rx_buf_needed) {
+-		skb = dev_alloc_skb(pipe->buf_sz);
++		skb = alloc_skb(pipe->buf_sz + NET_SKB_PAD, GFP_ATOMIC);
+ 		if (!skb) {
+ 			ret = -ENOMEM;
+ 			goto exit;
+ 		}
+ 
++		skb_reserve(skb, NET_SKB_PAD);
++
+ 		WARN_ON_ONCE(!IS_ALIGNED((unsigned long)skb->data, 4));
+ 
+ 		paddr = dma_map_single(ab->dev, skb->data,
+--- a/drivers/net/wireless/ath/ath12k/dp_mon.c
++++ b/drivers/net/wireless/ath/ath12k/dp_mon.c
+@@ -667,10 +667,13 @@
+ 	ath12k_hal_srng_access_begin(ab, srng);
+ 
+ 	while (req_entries > 0) {
+-		skb = dev_alloc_skb(DP_RX_BUFFER_SIZE + DP_RX_BUFFER_ALIGN_SIZE);
++		skb = alloc_skb(DP_RX_BUFFER_SIZE + DP_RX_BUFFER_ALIGN_SIZE +
++				NET_SKB_PAD, GFP_ATOMIC);
+ 		if (unlikely(!skb))
+ 			goto fail_alloc_skb;
+ 
++		skb_reserve(skb, NET_SKB_PAD);
++
+ 		if (!IS_ALIGNED((unsigned long)skb->data, DP_RX_BUFFER_ALIGN_SIZE)) {
+ 			skb_pull(skb,
+ 				 PTR_ALIGN(skb->data, DP_RX_BUFFER_ALIGN_SIZE) -
+--- a/drivers/net/wireless/ath/ath12k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath12k/dp_rx.c
+@@ -114,11 +114,13 @@
+ 	}
+ 
+ 	while (num_remain > 0) {
+-		skb = dev_alloc_skb(DP_RX_BUFFER_SIZE +
+-				    DP_RX_BUFFER_ALIGN_SIZE);
++		skb = alloc_skb(DP_RX_BUFFER_SIZE + DP_RX_BUFFER_ALIGN_SIZE +
++				NET_SKB_PAD, GFP_ATOMIC);
+ 		if (!skb)
+ 			break;
+ 
++		skb_reserve(skb, NET_SKB_PAD);
++
+ 		if (!IS_ALIGNED((unsigned long)skb->data,
+ 				DP_RX_BUFFER_ALIGN_SIZE)) {
+ 			skb_pull(skb,

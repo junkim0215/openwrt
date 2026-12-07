@@ -1,0 +1,40 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] wifi: ath12k: limit WMI endpoints to the firmware PHY count
+
+ath12k_htc_init() connects one WMI control service per radio before the
+firmware hardware mode is known, using hw_params->max_radios. QCN9274
+hw2.0 has max_radios = 2, but with an unset OTP board ID the driver loads
+the single-MAC firmware, which only provides WMI_CONTROL for MAC0:
+
+  HTC Service WMI MAC1 connect request failed: 0x1)
+  failed to connect to WMI CONTROL service status: -71
+
+The PHY count is already known at this point from the QMI PHY capability
+response. Do not connect more WMI endpoints than the firmware reports.
+
+Seen on Xiaomi BE6500 (QCN6224, 17cb:1109, OTP board ID 0xff).
+
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/drivers/net/wireless/ath/ath12k/htc.c
++++ b/drivers/net/wireless/ath/ath12k/htc.c
+@@ -777,6 +777,19 @@
+ 		break;
+ 	}
+ 
++	/* The firmware can expose fewer PHYs than the hardware maximum, e.g. a
++	 * QCN9274 running single-MAC firmware. Connecting a WMI service for a
++	 * MAC the firmware does not provide fails the whole HTC setup, so do
++	 * not exceed the PHY count reported over QMI.
++	 */
++	if (ab->qmi.num_radios && ab->qmi.num_radios != U8_MAX &&
++	    ab->qmi.num_radios < htc->wmi_ep_count) {
++		ath12k_info(ab,
++			   "limiting WMI endpoints from %u to %u (firmware PHY count)\n",
++			   htc->wmi_ep_count, ab->qmi.num_radios);
++		htc->wmi_ep_count = ab->qmi.num_radios;
++	}
++
+ 	/* setup our pseudo HTC control endpoint connection */
+ 	conn_req.ep_ops.ep_tx_complete = ath12k_htc_control_tx_complete;
+ 	conn_req.ep_ops.ep_rx_complete = ath12k_htc_control_rx_complete;

@@ -1,0 +1,32 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Xiaomi BE6500: keep the 2.4 GHz radio at 20 MHz. A 40 MHz setting
+# triggers the 20/40 coexistence scan, which has been seen to crash the
+# IPQ5332 WLAN firmware early and oops the kernel (reported on GL-BE9300).
+# Freshly generated configs are already 20 MHz (mac80211.uc); this only
+# narrows a 2.4 GHz radio carried over at 40 MHz.
+
+. /lib/functions.sh
+
+[ "$(board_name)" = "xiaomi,be6500" ] || exit 0
+
+be6500_2g_20mhz() {
+	local band htmode
+
+	config_get band "$1" band
+	[ "$band" = "2g" ] || return 0
+
+	config_get htmode "$1" htmode
+	case "$htmode" in
+	HT40*|HE40|EHT40)
+		uci -q set "wireless.$1.htmode=${htmode%%40*}20"
+		;;
+	esac
+}
+
+config_load wireless || exit 0
+config_foreach be6500_2g_20mhz wifi-device
+uci -q commit wireless
+
+exit 0

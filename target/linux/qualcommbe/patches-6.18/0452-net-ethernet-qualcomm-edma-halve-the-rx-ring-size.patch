@@ -1,0 +1,30 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] net: ethernet: qualcomm: edma: halve the rx ring size
+
+Purpose: about 16 MiB less memory on 512 MB boards. Upstream: not
+submitted (a board-size trade-off). Tested: Xiaomi BE6500 at 100 Mbit/s,
+no fifo_full or drops, same throughput; MemAvailable about 138 MB after
+boot together with ath12k 114; not tested at 1G/2.5G line rate.
+
+Every rx fill ring is filled with count - 1 buffers at start-up. On the
+IPQ5332 there are four fill rings of 2048 entries, so 8188 buffers of
+1984 bytes are parked on the rings; with 0450 each one is a kmalloc-4k
+object (1984 + NET_SKB_PAD + skb_shared_info > 2 KiB), about 32 MiB on a
+512 MB board. Use 1024 entries for the fill and descriptor rings.
+
+The size must stay a power of two (it is used as an index mask) and
+well above the flow control thresholds (X-OFF 32, X-ON 64 free entries).
+
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_rx.h
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_rx.h
+@@ -28,7 +28,7 @@
+ #define EDMA_RXDESC_SEC_DESC(R, i)	EDMA_GET_SDESC(R, i, \
+ 						struct edma_rxdesc_sec)
+ 
+-#define EDMA_RX_RING_SIZE	2048
++#define EDMA_RX_RING_SIZE	1024
+ 
+ #define EDMA_RX_RING_SIZE_MASK	(EDMA_RX_RING_SIZE - 1)
+ #define EDMA_RX_RING_ID_MASK		0x1F

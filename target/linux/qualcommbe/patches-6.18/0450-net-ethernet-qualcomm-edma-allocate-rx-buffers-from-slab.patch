@@ -1,0 +1,38 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] net: ethernet: qualcomm: edma: allocate rx buffers from slab
+
+Purpose: keep EDMA rx buffers from pinning page_frag chunks on 512 MB
+boards. Upstream: not submitted; the EDMA driver is not upstream yet.
+Tested: Xiaomi BE6500 (IPQ5312), 117 h without a reboot.
+
+The EDMA rx fill buffers come from dev_alloc_skb(), which carves them out
+of the per-CPU page_frag cache (32 KiB chunks). A chunk is only released
+once every fragment in it has been freed, so buffers parked on the rx
+fill rings pin whole chunks; on a 512 MB IPQ5332 board page_frag pages
+kept growing until OOM. Allocate the non page-mode buffers from the
+kmalloc caches with alloc_skb() and keep the NET_SKB_PAD headroom that
+dev_alloc_skb() reserved, so skb->data, the DMA mapping size and the
+completion path stay the same.
+
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_rx.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_rx.c
+@@ -47,7 +47,7 @@
+ 
+ 		rxfill_desc = EDMA_RXFILL_DESC(rxfill_ring, prod_idx);
+ 
+-		skb = dev_alloc_skb(rx_alloc_size);
++		skb = alloc_skb(rx_alloc_size + NET_SKB_PAD, GFP_ATOMIC);
+ 		if (unlikely(!skb)) {
+ 			u64_stats_update_begin(&rxfill_stats->syncp);
+ 			++rxfill_stats->alloc_failed;
+@@ -55,7 +55,7 @@
+ 			break;
+ 		}
+ 
+-		skb_reserve(skb, EDMA_RX_SKB_HEADROOM + NET_IP_ALIGN);
++		skb_reserve(skb, NET_SKB_PAD + EDMA_RX_SKB_HEADROOM + NET_IP_ALIGN);
+ 
+ 		if (likely(!page_mode)) {
+ 			buff_addr = dma_map_single(dev, skb->data, dma_map_size, DMA_FROM_DEVICE);

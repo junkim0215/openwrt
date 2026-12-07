@@ -1,0 +1,41 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] dt-bindings: net: pcs: qcom,ipq9574-pcs: add the 50MHz clock output
+
+The UNIPHY has a 50MHz reference clock output (CLKOUT_50M_CTRL at
+offset 0x610). Boards use it to clock an external Ethernet PHY or
+switch: on the Xiaomi BE6500 (IPQ5312) the QCA8386 XO is fed from the
+UNIPHY0 output.
+
+Add a third clock specifier, PCS_CLKOUT_50M_CLK, so a consumer can
+describe that link in DT.
+
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/Documentation/devicetree/bindings/net/pcs/qcom,ipq9574-pcs.yaml
++++ b/Documentation/devicetree/bindings/net/pcs/qcom,ipq9574-pcs.yaml
+@@ -104,7 +104,11 @@
+ 
+   '#clock-cells':
+     const: 1
+-    description: See include/dt-bindings/net/qcom,ipq9574-pcs.h for constants
++    description: |
++      See include/dt-bindings/net/qcom,ipq9574-pcs.h for constants.
++      Besides the RX and TX clocks supplied to NSSCC, the UNIPHY provides
++      a 50MHz reference clock output (PCS_CLKOUT_50M_CLK) which a board
++      can route to an external Ethernet PHY or switch.
+ 
+ patternProperties:
+   '^pcs-mii@[0-4]$':
+--- a/include/dt-bindings/net/qcom,ipq9574-pcs.h
++++ b/include/dt-bindings/net/qcom,ipq9574-pcs.h
+@@ -12,4 +12,10 @@
+ #define PCS_RX_CLK		0
+ #define PCS_TX_CLK		1
+ 
++/*
++ * The 50MHz reference clock output of the UNIPHY (CLKOUT_50M), used by
++ * boards that clock an external PHY or switch from the SoC.
++ */
++#define PCS_CLKOUT_50M_CLK	2
++
+ #endif /* _DT_BINDINGS_PCS_QCOM_IPQ9574_H */

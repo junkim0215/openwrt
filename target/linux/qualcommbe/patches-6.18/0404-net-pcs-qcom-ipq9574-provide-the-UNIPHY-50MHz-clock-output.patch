@@ -1,0 +1,147 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] net: pcs: qcom-ipq9574: provide the UNIPHY 50MHz clock output
+
+Register the UNIPHY CLKOUT_50M output as a third clock of the PCS
+clock provider (PCS_CLKOUT_50M_CLK). Enabling it sets the enable bit
+and clears the divide-by-2 select, giving 50MHz; disabling clears the
+enable bit.
+
+The output only works while the UNIPHY SYS and AHB clocks run. The
+driver takes both at probe, before the clock provider is registered,
+so a consumer can never get the output with those clocks off, and
+clk_disable_unused cannot gate them because they are held. A consumer
+such as an external switch clock controller that lists this clock is
+probed only after the PCS (fw_devlink, -EPROBE_DEFER from clk_get), so
+its reference is running before it is taken out of reset.
+
+The mode configuration pulses the UNIPHY analog reset; set the output
+again afterwards when it is in use.
+
+The output is not offered when "qcom,uniphy-clkout-25mhz" is set, as
+that selects the 25MHz setting of the same register.
+
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/drivers/net/pcs/pcs-qcom-ipq9574.c
++++ b/drivers/net/pcs/pcs-qcom-ipq9574.c
+@@ -162,6 +162,9 @@
+ 	struct clk_hw rx_hw;
+ 	/* TX clock supplied to NSSCC */
+ 	struct clk_hw tx_hw;
++	/* 50MHz reference clock output (CLKOUT_50M) */
++	struct clk_hw clkout_hw;
++	bool clkout_on;
+ 
+ 	struct ipq_pcs_mii *qpcs_mii[PCS_MAX_MII_NRS];
+ 	struct reset_control *xpcs_rstc;
+@@ -464,6 +467,16 @@
+ 
+ 	qpcs->interface = interface;
+ 
++	/* Keep the 50MHz reference output on across the reconfiguration */
++	if (qpcs->clkout_on) {
++		ret = regmap_update_bits(qpcs->regmap, PCS_CLKOUT_50M_CTRL,
++					 PCS_CLKOUT_50M_25M_EN |
++					 PCS_CLKOUT_50M_DIV2_SEL,
++					 PCS_CLKOUT_50M_25M_EN);
++		if (ret)
++			return ret;
++	}
++
+ 	/* The clock output register is only writable after PLL reset
+ 	 * and calibration, so this cannot be done at probe.
+ 	 */
+@@ -1042,6 +1055,57 @@
+ 	.recalc_rate = ipq_pcs_tx_clk_recalc_rate,
+ };
+ 
++/* The UNIPHY 50MHz reference clock output. It runs from the UNIPHY,
++ * so it needs only the SYS and AHB clocks this driver already holds.
++ */
++static int ipq_pcs_clkout_enable(struct clk_hw *hw)
++{
++	struct ipq_pcs *qpcs = container_of(hw, struct ipq_pcs, clkout_hw);
++	int ret;
++
++	ret = regmap_update_bits(qpcs->regmap, PCS_CLKOUT_50M_CTRL,
++				 PCS_CLKOUT_50M_25M_EN |
++				 PCS_CLKOUT_50M_DIV2_SEL,
++				 PCS_CLKOUT_50M_25M_EN);
++	if (!ret)
++		qpcs->clkout_on = true;
++
++	return ret;
++}
++
++static void ipq_pcs_clkout_disable(struct clk_hw *hw)
++{
++	struct ipq_pcs *qpcs = container_of(hw, struct ipq_pcs, clkout_hw);
++
++	qpcs->clkout_on = false;
++	regmap_clear_bits(qpcs->regmap, PCS_CLKOUT_50M_CTRL,
++			  PCS_CLKOUT_50M_25M_EN);
++}
++
++static int ipq_pcs_clkout_is_enabled(struct clk_hw *hw)
++{
++	struct ipq_pcs *qpcs = container_of(hw, struct ipq_pcs, clkout_hw);
++	unsigned int val;
++
++	if (regmap_read(qpcs->regmap, PCS_CLKOUT_50M_CTRL, &val))
++		return 0;
++
++	return !!(val & PCS_CLKOUT_50M_25M_EN);
++}
++
++static unsigned long ipq_pcs_clkout_recalc_rate(struct clk_hw *hw,
++						unsigned long parent_rate)
++{
++	return 50000000;
++}
++
++static const struct clk_ops ipq_pcs_clkout_ops = {
++	.enable = ipq_pcs_clkout_enable,
++	.disable = ipq_pcs_clkout_disable,
++	.is_enabled = ipq_pcs_clkout_is_enabled,
++	.recalc_rate = ipq_pcs_clkout_recalc_rate,
++};
++
+ static struct clk_hw *ipq_pcs_clk_hw_get(struct of_phandle_args *clkspec,
+ 					 void *data)
+ {
+@@ -1052,6 +1116,10 @@
+ 		return &qpcs->rx_hw;
+ 	case PCS_TX_CLK:
+ 		return &qpcs->tx_hw;
++	case PCS_CLKOUT_50M_CLK:
++		if (qpcs->clkout_hw.clk)
++			return &qpcs->clkout_hw;
++		break;
+ 	}
+ 
+ 	return ERR_PTR(-EINVAL);
+@@ -1090,6 +1158,24 @@
+ 	if (ret)
+ 		return ret;
+ 
++	/* The 25MHz output selected by "qcom,uniphy-clkout-25mhz" uses the
++	 * same register; only offer the 50MHz clock when that is not set.
++	 */
++	if (!of_property_read_bool(qpcs->dev->of_node,
++				   "qcom,uniphy-clkout-25mhz")) {
++		init.ops = &ipq_pcs_clkout_ops;
++		init.name = devm_kasprintf(qpcs->dev, GFP_KERNEL,
++					   "%s::clkout_50m",
++					   dev_name(qpcs->dev));
++		if (!init.name)
++			return -ENOMEM;
++
++		qpcs->clkout_hw.init = &init;
++		ret = devm_clk_hw_register(qpcs->dev, &qpcs->clkout_hw);
++		if (ret)
++			return ret;
++	}
++
+ 	return devm_of_clk_add_hw_provider(qpcs->dev, ipq_pcs_clk_hw_get, qpcs);
+ }
+ 

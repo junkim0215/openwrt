@@ -1,0 +1,112 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Xiaomi BE6500: bring the 2.4 GHz radio (IPQ5332 AHB, c000000.wifi) back
+# after a Q6 firmware crash. Started from /etc/hotplug.d/rpmsg when the
+# IPCRTR channel of the Q6 comes back. The 5 GHz radio (PCIe) is not touched.
+
+. /lib/functions.sh
+
+DEV=c000000.wifi
+DRV=/sys/bus/platform/drivers/ath12k_wifi7_ahb
+FLAG=/var/run/be6500-q6-crashed
+LOCK=/var/lock/be6500-q6-recover.lock
+TRIES=3
+
+log() { logger -t q6-recover "$*"; }
+
+[ "$(board_name)" = "xiaomi,be6500" ] || exit 0
+
+exec 9>"$LOCK"
+flock -n 9 || { log "already running"; exit 0; }
+
+q6_running() {
+	local r
+
+	for r in /sys/class/remoteproc/remoteproc*; do
+		[ "$(cat "$r/name" 2>/dev/null)" = "q6wcss" ] || continue
+		[ "$(cat "$r/state" 2>/dev/null)" = "running" ] && return 0
+	done
+	return 1
+}
+
+# the phy name changes on every rebind (phy0, phy2, ...): look it up by path
+phy_of_dev() {
+	local p
+
+	for p in /sys/bus/platform/devices/$DEV/ieee80211/phy*; do
+		[ -e "$p" ] && { echo "${p##*/}"; return 0; }
+	done
+	return 1
+}
+
+radio=
+find_radio() {
+	local path
+
+	config_get path "$1" path
+	case "$path" in
+	*"$DEV") radio="$1" ;;
+	esac
+}
+config_load wireless
+config_foreach find_radio wifi-device
+[ -n "$radio" ] || log "no wifi-device with path */$DEV, the radio will not be reconfigured"
+
+wifi_cmd() {
+	[ -n "$radio" ] || return 0
+	ubus call network.wireless "$1" "{\"device\":\"$radio\"}"
+}
+
+try=0
+while [ -e "$FLAG" ] && [ $try -lt $TRIES ]; do
+	try=$((try + 1))
+
+	n=0
+	until q6_running; do
+		n=$((n + 1))
+		[ $n -gt 60 ] && { log "try $try: Q6 not running after 60 s, giving up"; exit 1; }
+		sleep 1
+	done
+	# a crash from here on sets the flag again and causes another try
+	rm -f "$FLAG"
+
+	log "try $try: Q6 running, taking $radio down"
+	wifi_cmd down
+
+	if [ -e "$DRV/$DEV" ]; then
+		log "try $try: unbinding $DEV"
+		echo "$DEV" > "$DRV/unbind" 9>&-
+	fi
+	sleep 2
+
+	log "try $try: binding $DEV"
+	if ! echo "$DEV" > "$DRV/bind" 9>&-; then
+		log "try $try: bind failed"
+		: > "$FLAG"
+		sleep 5
+		continue
+	fi
+
+	n=0
+	phy=
+	until phy=$(phy_of_dev); do
+		n=$((n + 1))
+		if [ $n -gt 40 ]; then
+			log "try $try: no phy under $DEV after 40 s"
+			: > "$FLAG"
+			break
+		fi
+		sleep 1
+	done
+	[ -n "$phy" ] && log "try $try: $DEV is $phy"
+done
+
+if [ -e "$FLAG" ]; then
+	log "giving up after $try tries"
+	exit 1
+fi
+
+log "bringing $radio up"
+wifi_cmd up
+log "done"

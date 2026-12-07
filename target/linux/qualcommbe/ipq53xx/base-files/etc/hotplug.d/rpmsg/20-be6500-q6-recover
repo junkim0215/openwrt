@@ -1,0 +1,23 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Xiaomi BE6500: the IPQ5332 Q6 (2.4 GHz) restarts by itself after a
+# firmware crash, but ath12k does not recover the AHB radio. The GLINK edge
+# of the Q6 goes down and up with it, and so does its IPCRTR channel:
+# remove marks the crash, add starts the rebind in the background (the
+# rebind itself needs hotplug for the caldata request).
+
+[ "$MODALIAS" = "rpmsg:IPCRTR" ] || exit 0
+[ "$(board_name)" = "xiaomi,be6500" ] || exit 0
+
+case "$ACTION" in
+remove)
+	logger -t q6-recover "IPCRTR removed, Q6 went down"
+	: > /var/run/be6500-q6-crashed
+	;;
+add)
+	[ -e /var/run/be6500-q6-crashed ] || exit 0
+	logger -t q6-recover "IPCRTR added, Q6 is back"
+	/usr/sbin/be6500-q6-recover </dev/null >/dev/null 2>&1 &
+	;;
+esac

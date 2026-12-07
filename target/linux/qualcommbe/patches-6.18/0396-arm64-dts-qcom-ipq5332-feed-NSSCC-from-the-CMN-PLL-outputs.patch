@@ -1,0 +1,45 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] arm64: dts: qcom: ipq5332: feed NSSCC from the CMN PLL outputs
+
+The NSSCC node took its 200 MHz and 300 MHz parents from two fixed-clock
+placeholders. They only had the right rate when the boot loader had
+already programmed the CMN PLL, which some vendor boot loaders do only
+when they bring up the network.
+
+Now that the CMN PLL node exists, take both parents from its PPE
+(200 MHz) and NSS (300 MHz) outputs and drop the placeholders.
+
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/arch/arm64/boot/dts/qcom/ipq5332.dtsi
++++ b/arch/arm64/boot/dts/qcom/ipq5332.dtsi
+@@ -18,18 +18,6 @@
+ 	#size-cells = <2>;
+ 
+ 	clocks {
+-		cmn_pll_nss_200m_clk: cmn-pll-nss-200m-clk {
+-			compatible = "fixed-clock";
+-			clock-frequency = <200000000>;
+-			#clock-cells = <0>;
+-		};
+-
+-		cmn_pll_nss_300m_clk: cmn-pll-nss-300m-clk {
+-			compatible = "fixed-clock";
+-			clock-frequency = <300000000>;
+-			#clock-cells = <0>;
+-		};
+-
+ 		ref_48mhz_clk: ref-48mhz-clk {
+ 			compatible = "fixed-factor-clock";
+ 			clocks = <&xo_clk>;
+@@ -1120,8 +1108,8 @@
+ 		nsscc: clock-controller@39b00000 {
+ 			compatible = "qcom,ipq5332-nsscc";
+ 			reg = <0x39b00000 0x80000>;
+-			clocks = <&cmn_pll_nss_200m_clk>,
+-				 <&cmn_pll_nss_300m_clk>,
++			clocks = <&cmn_pll IPQ5332_PPE_200MHZ_CLK>,
++				 <&cmn_pll IPQ5332_NSS_300MHZ_CLK>,
+ 				 <&gcc GPLL0_OUT_AUX>,
+ 				 <&pcs0 0>,
+ 				 <&pcs0 1>,

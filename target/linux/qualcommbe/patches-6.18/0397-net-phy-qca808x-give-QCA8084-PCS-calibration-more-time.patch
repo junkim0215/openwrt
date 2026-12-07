@@ -1,0 +1,75 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] net: phy: qca808x: give QCA8084 PCS calibration more time
+
+The PCS calibration poll gave up after 100 ms. The vendor boot loader
+waits for calibration done without any limit. Wait up to 1 s, and if
+that still times out, run the analog reset and calibration once more.
+
+On failure, qca8084_sgmii_set_mode() asserted the SRDS1_SYS reset before
+gating the clock. The reset is a bit in the same CBCR as the clock gate,
+so the later disable warned "status stuck at 'on'". Gate the clock
+first, then assert the reset.
+
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/drivers/net/phy/qcom/qca8084_serdes.c
++++ b/drivers/net/phy/qcom/qca8084_serdes.c
+@@ -396,7 +396,13 @@
+ 				  FIELD_PREP(QP_USXG_OPTION1_DATAPASS, data));
+ }
+ 
+-static int qca8084_do_calibration(struct mdio_device *mdio_dev)
++/* The vendor boot loader polls for calibration done without a time limit;
++ * 100 ms is not always enough here, so allow 1 s.
++ */
++#define QCA8084_CALIBRATION_TIMEOUT_US		1000000
++#define QCA8084_CALIBRATION_ATTEMPTS		2
++
++static int qca8084_do_calibration_once(struct mdio_device *mdio_dev)
+ {
+ 	int ret;
+ 
+@@ -414,8 +420,26 @@
+ 	/* Wait calibration done */
+ 	return read_poll_timeout(mdiodev_c45_read, ret,
+ 				 (ret & CALIBRATION_DONE),
+-				 100, 100000, true, mdio_dev,
+-				 MDIO_MMD_PMAPMD, CALIBRATION4);
++				 100, QCA8084_CALIBRATION_TIMEOUT_US, true,
++				 mdio_dev, MDIO_MMD_PMAPMD, CALIBRATION4);
++}
++
++/* Run the analog reset and calibration, and repeat it once on timeout. */
++static int qca8084_do_calibration(struct mdio_device *mdio_dev)
++{
++	int i, ret;
++
++	for (i = 0; i < QCA8084_CALIBRATION_ATTEMPTS; i++) {
++		ret = qca8084_do_calibration_once(mdio_dev);
++		if (ret != -ETIMEDOUT)
++			break;
++
++		if (i + 1 < QCA8084_CALIBRATION_ATTEMPTS)
++			dev_warn(&mdio_dev->dev,
++				 "PCS calibration timeout, retrying\n");
++	}
++
++	return ret;
+ }
+ 
+ 
+@@ -715,7 +739,14 @@
+ 	return 0;
+ 
+ err_reset:
++	/* The SRDS1_SYS reset is a bit in the same CBCR as the clock gate:
++	 * gate the clock first, otherwise the branch never reports off.
++	 */
++	clk_disable_unprepare(pcs_data->clks[PCS_CLK]);
+ 	reset_control_assert(pcs_data->rstc);
++
++	return ret;
++
+ err_clk:
+ 	clk_disable_unprepare(pcs_data->clks[PCS_CLK]);
+ 

@@ -1,0 +1,30 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] wifi: ath12k: ahb: pick the memory profile from the RAM size
+
+Purpose: same profile choice as PCI on small boards. Upstream: not
+submitted. Tested: Xiaomi BE6500, the IPQ5332 firmware 1.4-01734 starts
+with LOW_512_M; MemAvailable about 138 MB after boot together with 0452.
+
+The AHB probe hardcodes ATH12K_QMI_MEMORY_MODE_DEFAULT, while PCI uses
+ath12k_core_get_memory_mode(), which selects LOW_512_M below 512 MiB of
+RAM. On a 512 MB IPQ5332 board the DEFAULT profile fills a 4096 entry
+monitor buffer ring with 2 KiB rx buffers (kmalloc-4k each) and sizes the
+tx completion rings and tx descriptor pools for 32768 entries. Use the
+same selection as PCI.
+
+The memory mode is also sent to the firmware in the QMI host capability
+request (mem_cfg_mode).
+
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/drivers/net/wireless/ath/ath12k/wifi7/ahb.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/ahb.c
+@@ -51,7 +51,7 @@ static int ath12k_wifi7_ahb_probe(struct
+ 		return -EOPNOTSUPP;
+ 	}
+ 
+-	ab->target_mem_mode = ATH12K_QMI_MEMORY_MODE_DEFAULT;
++	ab->target_mem_mode = ath12k_core_get_memory_mode(ab);
+ 	ab->hw_rev = hw_rev;
+ 
+ 	ret = ath12k_wifi7_hw_init(ab);

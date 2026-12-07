@@ -1,0 +1,164 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] net: dsa: qca8386: expose the port MIB counters
+
+Enable the MIB module and report the per-port MIB counters through
+ethtool -S. The QCA8386 switch core uses the QCA8337 (isisc) MIB block:
+module enable at 0x030 bit 0, MIB_CPU_KEEP at 0x034 bit 20 and 41
+counters at 0x1000 + 0x100 * port, as in the isisc register map of the
+vendor SSDK (which drives this chip with its isisc layer) and in the
+mainline qca8k driver. Counters are kept across reads, as in qca8k.
+
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/drivers/net/dsa/qca/qca8386.c
++++ b/drivers/net/dsa/qca/qca8386.c
+@@ -116,6 +116,14 @@
+ #define   QCA8386_EGREES_VLAN_PORT_MASK(_i)	(GENMASK(11, 0) << QCA8386_EGREES_VLAN_PORT_SHIFT(_i))
+ #define   QCA8386_EGREES_VLAN_PORT(_i, x)	((x) << QCA8386_EGREES_VLAN_PORT_SHIFT(_i))
+ 
++#define QCA8386_REG_MODULE_EN			0x030
++#define   QCA8386_MODULE_EN_MIB			BIT(0)
++#define QCA8386_REG_MIB				0x034
++#define   QCA8386_MIB_CPU_KEEP			BIT(20)
++
++/* Per-port MIB counters, same layout as the QCA8337 (isisc) */
++#define QCA8386_PORT_MIB_COUNTER(_i)		(0x1000 + (_i) * 0x100)
++
+ /* Upper bound of the switch-core register window. */
+ #define QCA8386_MAX_REGISTER			0x16ac
+ 
+@@ -160,6 +168,58 @@
+ #define QCA8386_CLK_RATE_100M	25000000UL
+ #define QCA8386_CLK_RATE_10M	2500000UL
+ 
++struct qca8386_mib_desc {
++	unsigned int size;	/* in 32-bit registers */
++	unsigned int offset;
++	const char *name;
++};
++
++#define MIB_DESC(_s, _o, _n) { .size = (_s), .offset = (_o), .name = (_n) }
++
++static const struct qca8386_mib_desc qca8386_mib[] = {
++	MIB_DESC(1, 0x00, "RxBroad"),
++	MIB_DESC(1, 0x04, "RxPause"),
++	MIB_DESC(1, 0x08, "RxMulti"),
++	MIB_DESC(1, 0x0c, "RxFcsErr"),
++	MIB_DESC(1, 0x10, "RxAlignErr"),
++	MIB_DESC(1, 0x14, "RxRunt"),
++	MIB_DESC(1, 0x18, "RxFragment"),
++	MIB_DESC(1, 0x1c, "Rx64Byte"),
++	MIB_DESC(1, 0x20, "Rx128Byte"),
++	MIB_DESC(1, 0x24, "Rx256Byte"),
++	MIB_DESC(1, 0x28, "Rx512Byte"),
++	MIB_DESC(1, 0x2c, "Rx1024Byte"),
++	MIB_DESC(1, 0x30, "Rx1518Byte"),
++	MIB_DESC(1, 0x34, "RxMaxByte"),
++	MIB_DESC(1, 0x38, "RxTooLong"),
++	MIB_DESC(2, 0x3c, "RxGoodByte"),
++	MIB_DESC(2, 0x44, "RxBadByte"),
++	MIB_DESC(1, 0x4c, "RxOverFlow"),
++	MIB_DESC(1, 0x50, "Filtered"),
++	MIB_DESC(1, 0x54, "TxBroad"),
++	MIB_DESC(1, 0x58, "TxPause"),
++	MIB_DESC(1, 0x5c, "TxMulti"),
++	MIB_DESC(1, 0x60, "TxUnderRun"),
++	MIB_DESC(1, 0x64, "Tx64Byte"),
++	MIB_DESC(1, 0x68, "Tx128Byte"),
++	MIB_DESC(1, 0x6c, "Tx256Byte"),
++	MIB_DESC(1, 0x70, "Tx512Byte"),
++	MIB_DESC(1, 0x74, "Tx1024Byte"),
++	MIB_DESC(1, 0x78, "Tx1518Byte"),
++	MIB_DESC(1, 0x7c, "TxMaxByte"),
++	MIB_DESC(1, 0x80, "TxOverSize"),
++	MIB_DESC(2, 0x84, "TxByte"),
++	MIB_DESC(1, 0x8c, "TxCollision"),
++	MIB_DESC(1, 0x90, "TxAbortCol"),
++	MIB_DESC(1, 0x94, "TxMultiCol"),
++	MIB_DESC(1, 0x98, "TxSingleCol"),
++	MIB_DESC(1, 0x9c, "TxExcDefer"),
++	MIB_DESC(1, 0xa0, "TxDefer"),
++	MIB_DESC(1, 0xa4, "TxLateCol"),
++	MIB_DESC(1, 0xa8, "RxUnicast"),
++	MIB_DESC(1, 0xac, "TxUnicast"),
++};
++
+ struct qca8386_priv {
+ 	struct device *dev;
+ 	struct mii_bus *bus;
+@@ -687,6 +747,17 @@
+ 			goto err_clk_disable;
+ 	}
+ 
++	/* MIB counters for ethtool -S, kept across CPU reads. Diagnostic
++	 * only: a failure here does not stop the switch.
++	 */
++	ret = qca8386_rmw(priv, QCA8386_REG_MIB, QCA8386_MIB_CPU_KEEP,
++			  QCA8386_MIB_CPU_KEEP);
++	if (!ret)
++		ret = qca8386_rmw(priv, QCA8386_REG_MODULE_EN,
++				  QCA8386_MODULE_EN_MIB, QCA8386_MODULE_EN_MIB);
++	if (ret)
++		dev_warn(priv->dev, "failed to enable MIB counters: %d\n", ret);
++
+ 	/* Read one of the registers we just wrote straight back. Before the
+ 	 * switch-core reset this read returned 0 no matter what we wrote, so it
+ 	 * is the cheapest proof in dmesg that the core is actually alive.
+@@ -929,6 +1000,47 @@
+ 	clk_bulk_disable_unprepare(QCA8386_NUM_CLKS, priv->clks);
+ }
+ 
++static void qca8386_get_strings(struct dsa_switch *ds, int port,
++				u32 stringset, uint8_t *data)
++{
++	int i;
++
++	if (stringset != ETH_SS_STATS)
++		return;
++
++	for (i = 0; i < ARRAY_SIZE(qca8386_mib); i++)
++		ethtool_puts(&data, qca8386_mib[i].name);
++}
++
++static void qca8386_get_ethtool_stats(struct dsa_switch *ds, int port,
++				      uint64_t *data)
++{
++	struct qca8386_priv *priv = ds->priv;
++	const struct qca8386_mib_desc *mib;
++	u32 reg, val, hi;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(qca8386_mib); i++) {
++		mib = &qca8386_mib[i];
++		reg = QCA8386_PORT_MIB_COUNTER(port) + mib->offset;
++
++		if (qca8386_read(priv, reg, &val))
++			continue;
++
++		data[i] = val;
++		if (mib->size == 2 && !qca8386_read(priv, reg + 4, &hi))
++			data[i] |= (u64)hi << 32;
++	}
++}
++
++static int qca8386_get_sset_count(struct dsa_switch *ds, int port, int sset)
++{
++	if (sset != ETH_SS_STATS)
++		return 0;
++
++	return ARRAY_SIZE(qca8386_mib);
++}
++
+ static const struct dsa_switch_ops qca8386_switch_ops = {
+ 	.get_tag_protocol	= qca8386_get_tag_protocol,
+ 	.setup			= qca8386_setup,
+@@ -939,6 +1051,9 @@
+ 	.port_stp_state_set	= qca8386_port_stp_state_set,
+ 	.port_bridge_join	= qca8386_port_bridge_join,
+ 	.port_bridge_leave	= qca8386_port_bridge_leave,
++	.get_strings		= qca8386_get_strings,
++	.get_ethtool_stats	= qca8386_get_ethtool_stats,
++	.get_sset_count		= qca8386_get_sset_count,
+ };
+ 
+ /* ---- probe / remove ---------------------------------------------------- */

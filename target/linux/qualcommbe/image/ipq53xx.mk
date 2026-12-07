@@ -50,7 +50,8 @@ define Device/xiaomi_be6500
 	DEVICE_MODEL := BE6500
 	DEVICE_DTS := ipq5312-xiaomi-be6500
 	SOC := ipq5312
-	DEVICE_PACKAGES := kmod-ath12k ath12k-firmware-qcn9274 kmod-qrtr-smd
+	DEVICE_PACKAGES := kmod-ath12k ath12k-firmware-qcn9274 ath12k-board-xiaomi-be6500 \
+		kmod-qrtr-smd
 	BLOCKSIZE := 128k
 	PAGESIZE := 2048
 	SUBPAGESIZE := 2048

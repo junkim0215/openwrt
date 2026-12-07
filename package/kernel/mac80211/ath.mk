@@ -69,6 +69,11 @@ config-$(call config_package,ath11k) += ATH11K
 config-$(call config_package,ath11k-ahb) += ATH11K_AHB
 config-$(call config_package,ath11k-pci) += ATH11K_PCI
 config-$(call config_package,ath12k) += ATH12K
+ifdef CONFIG_TARGET_qualcommbe
+ifdef CONFIG_PACKAGE_kmod-ath12k
+config-y += ATH12K_AHB
+endif
+endif
 
 config-$(call config_package,ath5k) += ATH5K ATH5K_PCI
 

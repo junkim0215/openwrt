@@ -1,0 +1,16 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Xiaomi BE6500: the IPQ5332 Q6 firmware (2.4 GHz) is not part of the image.
+# Log once per boot when it is missing. This runs after logd; a message from
+# the firmware hotplug event would be lost, because ath12k asks for the
+# firmware from /etc/init.d/boot, before logd is up.
+
+START=98
+
+boot() {
+	[ "$(board_name)" = "xiaomi,be6500" ] || return 0
+	[ -e /lib/firmware/ath12k/IPQ5332/hw1.0/q6_fw0.mdt ] && return 0
+
+	logger -t be6500-2g-fw "2.4 GHz firmware is not installed, run be6500-fetch-2g-fw"
+}

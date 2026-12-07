@@ -1,0 +1,262 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Xiaomi BE6500: download and install the IPQ5332 Q6 firmware (2.4 GHz).
+#
+# The firmware is not part of the image. It is taken from a GL.iNet GL-BE9300
+# release image (fw.gl-inet.com/firmware/be9300/release/, linked from the
+# GL.iNet download center). In 4.10.0 to 4.10.3 the FIT image "wifi_fw" (a
+# squashfs, identical in all four) sits at bytes 588..9003595, so only the
+# first 9 MB are downloaded and the connection is closed. 4.10.3 is tried
+# first, 4.10.2 if that fails. The data and every file are checked against
+# the SHA-256 sums below before anything is installed.
+#
+# The kernel cannot mount that squashfs: its xz compressor options block has
+# a dictionary size of 0x9001c, which fs/squashfs/xz_wrapper.c rejects, and
+# one block of q6_fw1.b02 uses the ARM BCJ filter. unsquashfs (liblzma)
+# reads it, so the files are unpacked with it instead of a loop mount.
+#
+# usage: be6500-fetch-2g-fw [--check] [--force] [--reboot] [--url URL]
+
+# "URL OFFSET" per line, tried in order. Same wifi_fw data in both.
+SOURCES="
+https://fw.gl-inet.com/firmware/be9300/release/be9300-4.10.3_release1-1132-1124-1795504854.bin 588
+https://fw.gl-inet.com/firmware/be9300/release/be9300-4.10.2_release1-1131-1123-1795367638.bin 588
+"
+WIFI_FW_SIZE=9003008
+WIFI_FW_SHA256=1360713e2ac7bdf0a318bdd0a7d2f3442f325886a5855533f34f42a73df40bbb
+FW_VERSION="WLAN.WBE.1.4-01734-QCAHKSWPL_SILICONZ-1.99380.1.110523.41"
+
+FWDIR=/lib/firmware/ath12k/IPQ5332/hw1.0
+TARDIR=lib/firmware/ath12k/IPQ5332/hw1.0
+KEEP=/etc/sysupgrade.conf
+FW_KB=6900	# the 20 files, 7059052 bytes
+TMP_KB=16000	# wifi_fw squashfs (9003008 bytes) + the unpacked files
+
+FILES="
+iu_fw.b00 0c04a53d63f8eb1042d587f49a9fd437bb45460e2f4657a185ee5fa43d92f2a5
+iu_fw.b01 b707241545a346265aab1ffb32ff64b55bf8f8dc1b56a46ef33ce3d15db11d33
+iu_fw.b02 cafb00f4fdf8bfcfd7223f148426f9aabc1fe5edbe390f3013ad876b4ccb5091
+iu_fw.mdt b72bdd7bb4c94a4f687406520cc20a776b29a0ab44b466341ec6215f881c97db
+q6_fw0.b00 20e2e9591f9116e58b85b6e680e1fcb559bd42c9ac3c72cded58c88f360b118b
+q6_fw0.b01 b3a5b45da9f29d02622028cef4871198c7ac5b177048389b861db34bb7fa9bff
+q6_fw0.b02 cac3f6834ee956bb4a853be4a41a61230931d738d20b91ca629e31779028d17f
+q6_fw0.b03 f031214462e1f815dd5bd31a5b98f6bb405d91f19b3b114c132db818b0682edf
+q6_fw0.b04 61c2d457d1372e5db62e2a1f9c7dfb7d28d431d3bddf5af9f27a6cf129f64403
+q6_fw0.b05 78ea832219fcb2a13778f523c10df0abed965bcde871ed36bc4428a8a408e1f1
+q6_fw0.b06 29d278006217cce870f1de42b256682e1dea69c4c2b1d54554dea2276f852fc7
+q6_fw0.b07 25678a165a7b5aa004ee7b9c8742da5ef5c53f7596f230591deb8e3345c2c1ae
+q6_fw0.b08 ef2256f1c27ce85afe51ab381d12446b33c3b1d0782d2085f0ca7561fcf3c5f5
+q6_fw0.b09 d61cba0a88c4c2a61681fcce96a8b03e6f4198bfd152eebf41d8691409011ba1
+q6_fw0.b11 03ce463d5f8a3ab10ba51b803175d5efb444f465c10f7396ff7e2b07bf955392
+q6_fw0.mdt fc6a7fa14ba8ea5e428ba3c518a8aee031d7461ee083a55a9d36bc00437280b0
+q6_fw1.b00 b17506068a43b48f2b89deed0c2cc165fd7d225c527fa2d67edc00033df2669b
+q6_fw1.b01 b707241545a346265aab1ffb32ff64b55bf8f8dc1b56a46ef33ce3d15db11d33
+q6_fw1.b02 d8247470ecb353cb306161c9cf33eccf5ca1bed9444d9ffa732c714b71b1864e
+q6_fw1.mdt 3e87b080b3139371f72bfaf3e71e2182ff1f5b06f780396aef1f55b05e1f4428
+"
+LINKS="iu_fw q6_fw0 q6_fw1"
+
+CHECK=0
+FORCE=0
+REBOOT=0
+FROM_TAR=
+T=
+STAGE=
+
+msg() { echo "be6500-fetch-2g-fw: $*"; }
+die() { msg "error: $*" >&2; exit 1; }
+
+usage() {
+	cat <<EOF
+usage: be6500-fetch-2g-fw [options]
+  --check          show the state and exit
+  --force          install again even if the firmware is there
+  --reboot         reboot when done
+  --url URL        download from URL instead (wifi_fw at byte 588)
+EOF
+	exit "${1:-0}"
+}
+
+cleanup() {
+	[ -n "$T" ] && rm -rf "$T"
+	[ -n "$STAGE" ] && rm -rf "$STAGE"
+}
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--check) CHECK=1 ;;
+	--force) FORCE=1 ;;
+	--reboot) REBOOT=1 ;;
+	--url) [ -n "$2" ] || usage 1; SOURCES="$2 588"; shift ;;
+	# Not documented: install from a tar of lib/firmware/ath12k/IPQ5332/hw1.0
+	# (developer testing). The files are checked like a download.
+	--from-tar) [ -n "$2" ] || usage 1; FROM_TAR="$2"; shift ;;
+	-h|--help) usage 0 ;;
+	*) usage 1 ;;
+	esac
+	shift
+done
+
+. /lib/functions.sh
+[ "$(board_name)" = "xiaomi,be6500" ] || die "this is not a Xiaomi BE6500"
+
+installed_version() {
+	[ -f "$FWDIR/q6_fw0.b08" ] || return 1
+	strings "$FWDIR/q6_fw0.b08" |
+		sed -n 's/^QC_IMAGE_VERSION_STRING=\(WLAN\..*\)/\1/p' | head -n 1
+}
+
+# verify DIR: every file of the list is in DIR with the right SHA-256
+verify() {
+	local dir="$1" name sum bad=0
+
+	echo "$FILES" | while read -r name sum; do
+		[ -n "$name" ] || continue
+		[ -f "$dir/$name" ] || { msg "missing $name" >&2; echo bad; continue; }
+		[ "$(sha256sum "$dir/$name" | cut -d' ' -f1)" = "$sum" ] ||
+			{ msg "checksum mismatch: $name" >&2; echo bad; }
+	done | grep -q bad && bad=1
+	return $bad
+}
+
+kb_free() { df -k "$1" 2>/dev/null | awk 'NR==2 { print $4 }'; }
+
+if [ "$CHECK" = 1 ]; then
+	ver="$(installed_version)"
+	if [ -n "$ver" ]; then
+		msg "installed: $ver"
+		if verify "$FWDIR" 2>/dev/null; then
+			msg "files: all 20 match"
+		else
+			msg "files: some are missing or differ (run with --force)"
+		fi
+	else
+		msg "not installed"
+	fi
+	grep -qs "^$FWDIR/q6_fw0\.\*" "$KEEP" &&
+		msg "kept over sysupgrade: yes" || msg "kept over sysupgrade: no"
+	if ls -d /sys/bus/platform/devices/c000000.wifi/ieee80211/phy* >/dev/null 2>&1; then
+		msg "2.4 GHz radio: up"
+	else
+		msg "2.4 GHz radio: not running"
+	fi
+	exit 0
+fi
+
+ver="$(installed_version)"
+if [ -n "$ver" ] && [ "$FORCE" = 0 ]; then
+	msg "already installed: $ver"
+	msg "use --force to install again, --check to verify"
+	exit 0
+fi
+
+trap cleanup EXIT
+trap 'exit 1' INT TERM
+
+free_fw="$(kb_free /lib/firmware)"
+[ -n "$free_fw" ] && [ "$free_fw" -ge $((FW_KB + 1024)) ] ||
+	die "not enough flash space: ${free_fw:-?} KiB free, $((FW_KB + 1024)) KiB needed"
+
+T="$(mktemp -d /tmp/be6500-2g-fw.XXXXXX)" || die "cannot create a temporary directory"
+
+if [ -n "$FROM_TAR" ]; then
+	[ -f "$FROM_TAR" ] || die "$FROM_TAR not found"
+	msg "unpacking $FROM_TAR"
+	tar -xf "$FROM_TAR" -C "$T" 2>/dev/null || die "cannot unpack $FROM_TAR"
+	SRC="$T/$TARDIR"
+	[ -d "$SRC" ] || die "$FROM_TAR has no $TARDIR/"
+else
+	command -v unsquashfs >/dev/null ||
+		die "unsquashfs is missing (apk add squashfs-tools-unsquashfs)"
+	mem="$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo)"
+	need=$((TMP_KB + 32768))
+	[ -n "$mem" ] && [ "$mem" -ge "$need" ] ||
+		die "not enough free memory: ${mem:-?} KiB available, $need KiB needed"
+	free_tmp="$(kb_free /tmp)"
+	[ -n "$free_tmp" ] && [ "$free_tmp" -ge $((TMP_KB + 1024)) ] ||
+		die "not enough space in /tmp: ${free_tmp:-?} KiB free"
+
+	WAN_HINT="Set up the WAN (internet) connection first, then run be6500-fetch-2g-fw again."
+	host="$(echo "$SOURCES" | awk 'NF { print $1; exit }' | cut -d/ -f3)"
+	nslookup "$host" >/dev/null 2>&1 ||
+		die "cannot resolve $host: no internet or DNS. $WAN_HINT"
+
+	ok=0
+	bad_data=0
+	for src in $(echo "$SOURCES" | awk 'NF { print $1 "|" $2 }'); do
+		url="${src%|*}"
+		off="${src#*|}"
+		msg "downloading 9 MB of ${url##*/}"
+		# Only the first 9 MB are read; head closes the pipe after wifi_fw.
+		uclient-fetch -q -O - "$url" 2>/dev/null |
+			tail -c +$((off + 1)) | head -c "$WIFI_FW_SIZE" > "$T/wifi_fw"
+		size="$(wc -c < "$T/wifi_fw")"
+		if [ "$size" != "$WIFI_FW_SIZE" ]; then
+			msg "download failed ($size of $WIFI_FW_SIZE bytes)"
+		elif [ "$(sha256sum "$T/wifi_fw" | cut -d' ' -f1)" != "$WIFI_FW_SHA256" ]; then
+			msg "checksum mismatch on the downloaded data"
+			bad_data=1
+		else
+			ok=1
+			break
+		fi
+	done
+	if [ "$ok" != 1 ]; then
+		[ "$bad_data" = 1 ] &&
+			die "the downloaded data did not match, nothing installed"
+		die "cannot download from $host, nothing installed. $WAN_HINT"
+	fi
+	msg "download ok"
+
+	msg "unpacking"
+	# -mem: the default cache limit (512 MB) is the whole RAM of this board.
+	unsquashfs -q -n -no -p 1 -mem 8M -d "$T/x" "$T/wifi_fw" \
+		$(echo "$FILES" | awk 'NF { print $1 }') >"$T/log" 2>&1 || {
+		cat "$T/log" >&2
+		die "cannot unpack the wifi_fw image"
+	}
+	rm -f "$T/wifi_fw"
+	SRC="$T/x"
+fi
+
+msg "checking 20 files"
+verify "$SRC" || die "checksum mismatch, nothing installed"
+
+# Copy next to the target first (same filesystem), check again, then move.
+STAGE="$(dirname "$FWDIR")/.be6500-2g-fw.new"
+rm -rf "$STAGE"
+mkdir -p "$STAGE" "$FWDIR" || die "cannot write to $(dirname "$FWDIR")"
+echo "$FILES" | while read -r name sum; do
+	[ -n "$name" ] || continue
+	cp "$SRC/$name" "$STAGE/$name" || echo fail
+done | grep -q fail && die "copy failed (flash full?), nothing installed"
+sync
+verify "$STAGE" || die "copy check failed, nothing installed"
+
+msg "installing to $FWDIR"
+echo "$FILES" | while read -r name sum; do
+	[ -n "$name" ] || continue
+	mv -f "$STAGE/$name" "$FWDIR/$name"
+done
+for f in $LINKS; do
+	ln -sf "$f.mdt" "$FWDIR/$f.mbn"
+done
+sync
+rm -rf "$STAGE"
+STAGE=
+
+touch "$KEEP"
+for f in $LINKS; do
+	grep -qxF "$FWDIR/$f.*" "$KEEP" || echo "$FWDIR/$f.*" >> "$KEEP"
+done
+msg "listed in $KEEP: kept by sysupgrade, not by sysupgrade -n"
+
+msg "installed: $(installed_version)"
+if [ "$REBOOT" = 1 ]; then
+	msg "rebooting"
+	sync
+	reboot
+else
+	msg "reboot to start the 2.4 GHz radio"
+fi

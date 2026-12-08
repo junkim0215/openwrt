@@ -1,0 +1,179 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] net: ethernet: qualcomm: ppe: add a flow_offload module
+ parameter, off by default
+
+The flow offload series (0511-0557) is active as soon as the driver
+probes: it allocates the offload state, registers the indirect TC block
+and switchdev callbacks, programs the L3 interface, MY_MAC and parser
+registers of every port, registers a netdevice notifier, advertises
+NETIF_F_HW_TC and checks every TX frame in ndo_features_check().
+
+Put all of it behind qcom_ppe.flow_offload (read-only, default off).
+With it off, the driver programs the hardware and offers the netdevice
+features exactly as before the series; ndo_setup_tc returns -EOPNOTSUPP
+like a driver without one, and ndo_features_check returns the features
+unchanged like the version before the series.
+
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_port.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_port.c
+@@ -263,6 +263,9 @@ static int edma_port_parser_dsa_setup(st
+ 	enum edma_parser_state want;
+ 	int ret;
+ 
++	if (!ppe_flow_offload)
++		return 0;
++
+ #if IS_ENABLED(CONFIG_NET_DSA)
+ 	if (netdev_uses_dsa(netdev)) {
+ 		const struct dsa_device_ops *ops = netdev->dsa_ptr->tag_ops;
+@@ -335,6 +338,9 @@ static void edma_port_parser_dsa_teardow
+ {
+ 	int ret;
+ 
++	if (!ppe_flow_offload)
++		return;
++
+ 	((struct edma_port_priv *)netdev_priv(netdev))->parser_state = EDMA_PARSER_UNSET;
+ 
+ #if IS_ENABLED(CONFIG_NET_DSA)
+@@ -409,6 +415,9 @@ static int edma_port_netdev_nb_get(void)
+ {
+ 	int ret = 0;
+ 
++	if (!ppe_flow_offload)
++		return 0;
++
+ 	if (!edma_port_netdev_nb_users++)
+ 		ret = register_netdevice_notifier(&edma_port_netdev_nb);
+ 	if (ret)
+@@ -418,6 +427,9 @@ static int edma_port_netdev_nb_get(void)
+ 
+ static void edma_port_netdev_nb_put(void)
+ {
++	if (!ppe_flow_offload)
++		return;
++
+ 	if (!--edma_port_netdev_nb_users)
+ 		unregister_netdevice_notifier(&edma_port_netdev_nb);
+ }
+@@ -425,6 +437,7 @@ static void edma_port_netdev_nb_put(void
+ static int edma_port_open(struct net_device *netdev)
+ {
+ 	struct edma_port_priv *port_priv = (struct edma_port_priv *)netdev_priv(netdev);
++	netdev_features_t feat;
+ 	struct ppe_port *ppe_port;
+ 	int port_id;
+ 	int ret;
+@@ -436,10 +449,13 @@ static int edma_port_open(struct net_dev
+ 	 * checksum offloading and other features. Each port is
+ 	 * responsible to maintain the feature set it supports.
+ 	 */
+-	netdev->features |= EDMA_NETDEV_FEATURES;
+-	netdev->hw_features |= EDMA_NETDEV_FEATURES;
+-	netdev->vlan_features |= EDMA_NETDEV_FEATURES;
+-	netdev->wanted_features |= EDMA_NETDEV_FEATURES;
++	feat = EDMA_NETDEV_FEATURES;
++	if (!ppe_flow_offload)
++		feat &= ~NETIF_F_HW_TC;
++	netdev->features |= feat;
++	netdev->hw_features |= feat;
++	netdev->vlan_features |= feat;
++	netdev->wanted_features |= feat;
+ 
+ 	ppe_port  = port_priv->ppe_port;
+ 	port_id = ppe_port->port_id;
+@@ -539,6 +555,9 @@ static netdev_features_t edma_port_featu
+ 	unsigned int nvlan = 0;
+ 	int l3_off;
+ 
++	if (!ppe_flow_offload)
++		return features;
++
+ 	/* The TX checksum/TSO engine ignores skb->csum_start: no L3/L4
+ 	 * offsets are programmed into the TX descriptor, so the hardware
+ 	 * locates the headers with its own parser, which understands only
+@@ -747,6 +766,9 @@ static void edma_port_l3_if_update(struc
+ 	u32 my_mac, mtu;
+ 	int ret;
+ 
++	if (!ppe_flow_offload)
++		return;
++
+ 	/* Port ids, and so L3 interface indices, start at 1; the MY_MAC
+ 	 * table has one entry per port starting at 0.
+ 	 */
+@@ -878,10 +900,12 @@ void edma_port_destroy(struct ppe_port *
+ 	struct ppe_l3_if_eg_entry zero = {};
+ 	struct ppe_l3_if_in_entry in_zero = {};
+ 
+-	ppe_l3_if_port_bind(edma_ctx->ppe_dev, port_id, port_priv->l3_if_index, false);
+-	ppe_l3_if_in_entry_set(edma_ctx->ppe_dev, port_priv->l3_if_index, &in_zero);
+-	ppe_my_mac_entry_set(edma_ctx->ppe_dev, port_priv->l3_if_index - 1, NULL, false);
+-	ppe_l3_if_eg_entry_set(edma_ctx->ppe_dev, port_priv->l3_if_index, &zero);
++	if (ppe_flow_offload) {
++		ppe_l3_if_port_bind(edma_ctx->ppe_dev, port_id, port_priv->l3_if_index, false);
++		ppe_l3_if_in_entry_set(edma_ctx->ppe_dev, port_priv->l3_if_index, &in_zero);
++		ppe_my_mac_entry_set(edma_ctx->ppe_dev, port_priv->l3_if_index - 1, NULL, false);
++		ppe_l3_if_eg_entry_set(edma_ctx->ppe_dev, port_priv->l3_if_index, &zero);
++	}
+ 
+ 	edma_port_netdev_nb_put();
+ 	edma_port_deconfigure(netdev);
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe.c
+@@ -312,6 +312,16 @@ static int ppe_clock_init_and_reset(stru
+ 	return reset_control_deassert(rstc);
+ }
+ 
++/* Hardware flow offload is off unless this is set when the module loads.
++ * Off means none of it runs: no offload state or TC hooks, no L3
++ * interface, MY_MAC or parser programming, no netdevice notifier, and
++ * the EDMA netdevices offer the same features and TX checks as without
++ * the offload code.
++ */
++bool ppe_flow_offload;
++module_param_named(flow_offload, ppe_flow_offload, bool, 0444);
++MODULE_PARM_DESC(flow_offload, "Enable PPE hardware flow offload (default: off)");
++
+ static int qcom_ppe_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -346,9 +356,12 @@ static int qcom_ppe_probe(struct platfor
+ 	mutex_init(&ppe_dev->flow_tbl_lock);
+ 	mutex_init(&ppe_dev->host_tbl_lock);
+ 
+-	ret = ppe_offload_init(ppe_dev);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "PPE offload init failed\n");
++	if (ppe_flow_offload) {
++		ret = ppe_offload_init(ppe_dev);
++		if (ret)
++			return dev_err_probe(dev, ret, "PPE offload init failed\n");
++		dev_info(dev, "hardware flow offload enabled\n");
++	}
+ 
+ 	ret = ppe_clock_init_and_reset(ppe_dev, data);
+ 	if (ret) {
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe.h
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe.h
+@@ -73,4 +73,6 @@ struct ppe_device {
+ 	unsigned int num_icc_paths;
+ 	struct icc_bulk_data icc_paths[] __counted_by(num_icc_paths);
+ };
++extern bool ppe_flow_offload;
++
+ #endif
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_offload.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_offload.c
+@@ -2382,6 +2382,9 @@ static int ppe_offload_setup_tc_block(st
+  */
+ int ppe_offload_setup_tc(struct net_device *netdev, enum tc_setup_type type, void *type_data)
+ {
++	if (!ppe_flow_offload)
++		return -EOPNOTSUPP;
++
+ 	switch (type) {
+ 	case TC_SETUP_BLOCK:
+ 	case TC_SETUP_FT:

@@ -1,0 +1,57 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] net: dsa: qca8386: number the bridges under tag_8021q
+
+tag_8021q gives each VLAN-unaware bridge its own VID only when DSA
+numbers the bridges, and DSA does that only for a switch with
+ds->max_num_bridges set. Without it every bridge is number 0, the
+bridge VID is 3072, and the tagger decodes frames with that VID as
+coming from port 0 (the CPU port): "Couldn't decode source port" and
+no receive on bridged ports.
+
+Set max_num_bridges to DSA_TAG_8021Q_MAX_NUM_BRIDGES while tag_8021q
+is in use, as other tag_8021q drivers do in setup(), and back to 0 for
+the QCA tagger. The tagger switch is refused while a port is bridged,
+so no bridge has a number when the value changes.
+
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/drivers/net/dsa/qca/qca8386.c
++++ b/drivers/net/dsa/qca/qca8386.c
+@@ -943,9 +943,20 @@
+ 	struct dsa_switch *ds = priv->ds;
+ 	int ret;
+ 
++	/* Without bridge numbers DSA gives every bridge num 0, and tag_8021q
++	 * then uses VID 3072 for it, which decodes as "port 0" (the CPU port)
++	 * on receive. tag_8021q has VIDs for up to seven VLAN-unaware
++	 * bridges. Only set while tag_8021q is in use: the QCA tagger keeps
++	 * the old numbering. No port is bridged here (checked by the caller),
++	 * so no bridge has a number yet.
++	 */
++	ds->max_num_bridges = DSA_TAG_8021Q_MAX_NUM_BRIDGES;
++
+ 	ret = dsa_tag_8021q_register(ds, htons(ETH_P_8021Q));
+-	if (ret)
++	if (ret) {
++		ds->max_num_bridges = 0;
+ 		return ret;
++	}
+ 
+ 	ret = qca8386_lookup_vlan_mode_set(priv, QCA8386_PORT_LOOKUP_VLAN_MODE_SECURE);
+ 	if (ret)
+@@ -960,6 +971,7 @@
+ err_lookup:
+ 	qca8386_lookup_vlan_mode_set(priv, QCA8386_PORT_LOOKUP_VLAN_MODE_NONE);
+ 	dsa_tag_8021q_unregister(ds);
++	ds->max_num_bridges = 0;
+ 	return ret;
+ }
+ 
+@@ -973,6 +985,7 @@
+ 	ret |= qca8386_lookup_vlan_mode_set(priv, QCA8386_PORT_LOOKUP_VLAN_MODE_NONE);
+ 
+ 	dsa_tag_8021q_unregister(ds);
++	ds->max_num_bridges = 0;
+ 
+ 	/* Back to the PVID setup() gives every user port. */
+ 	dsa_switch_for_each_user_port(dp, ds)

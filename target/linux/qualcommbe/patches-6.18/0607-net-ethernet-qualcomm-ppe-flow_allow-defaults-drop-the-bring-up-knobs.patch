@@ -1,0 +1,170 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] net: ethernet: qualcomm: ppe: flow_allow defaults, drop the bring-up knobs
+
+be6500-hwoffload, release candidate. Our change to the Flint 3 flow
+engine by Kamil Bienkiewicz (ppe_offload.c).
+
+flow_allow now defaults to 3 (IPv4 SNAT and DNAT); IPv6 routed flows
+(bit 2) stay off until tested behind a tag_8021q switch. 0 keeps every
+flow in software and is what the BE6500 boot guard uses after a boot
+that did not last. The bring-up knobs flow_max and flow_flush are
+removed; the flush stays as ppe_offload_flush_all() for the VLAN table
+code, which has to drop the hardware flows before it changes the L3
+interfaces they name.
+
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_offload.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_offload.c
+@@ -369,28 +369,21 @@
+ 
+ static LIST_HEAD(ppe_offload_block_cb_list);
+ 
+-/* Experimental limits for bringing the offload up step by step
+- * (be6500-hwoffload). flow_allow is a bitmask of the flow kinds that may
+- * go to hardware; anything else stays in software (declined). flow_max
+- * caps the number of hardware flows. Both apply to new flows only.
+- * Writing 1 to flow_flush deletes every hardware flow (their packets go
+- * back to the software path; with flow_allow cleared first they stay
+- * there).
++/* flow_allow (be6500-hwoffload) is a bitmask of the flow kinds that may
++ * go to hardware; anything else stays in software (declined). It applies
++ * to new flows. IPv4 NAT in both directions by default; IPv6 routed
++ * flows are off until they have been tested behind a tag_8021q switch.
++ * 0 sends everything to the software path (used by the BE6500 boot
++ * guard after a boot that did not last).
+  */
+ #define PPE_OFFLOAD_ALLOW_SNAT	BIT(0)
+ #define PPE_OFFLOAD_ALLOW_DNAT	BIT(1)
+ #define PPE_OFFLOAD_ALLOW_IPV6	BIT(2)
+ 
+-static unsigned int ppe_offload_flow_allow = PPE_OFFLOAD_ALLOW_SNAT;
++static unsigned int ppe_offload_flow_allow = PPE_OFFLOAD_ALLOW_SNAT | PPE_OFFLOAD_ALLOW_DNAT;
+ module_param_named(flow_allow, ppe_offload_flow_allow, uint, 0644);
+ MODULE_PARM_DESC(flow_allow,
+-		 "Experimental: flow kinds allowed in hardware, bit 0 IPv4 SNAT, bit 1 IPv4 DNAT, bit 2 IPv6 routed (default 1)");
+-
+-static unsigned int ppe_offload_flow_max = 32;
+-module_param_named(flow_max, ppe_offload_flow_max, uint, 0644);
+-MODULE_PARM_DESC(flow_max, "Experimental: maximum number of hardware flows (default 32)");
+-
+-static struct ppe_offload_priv *ppe_offload_global;
++		 "Flow kinds allowed in hardware: bit 0 IPv4 SNAT, bit 1 IPv4 DNAT, bit 2 IPv6 routed (default 3)");
+ 
+ /* Local, zero-seeded accumulator for a FLOW_ACTION_MANGLE targeting
+  * the Ethernet header: the kernel emits up to three 4-byte masked
+@@ -1571,13 +1564,6 @@
+ 
+ 	entry = rhashtable_lookup_fast(&priv->flow_table, &cls->cookie,
+ 				       ppe_offload_flow_ht_params);
+-	if (!entry &&
+-	    atomic_read(&priv->flow_table.nelems) >= READ_ONCE(ppe_offload_flow_max)) {
+-		pr_info_once("ppe_offload: flow_max reached, further flows stay in software\n");
+-		ret = -EOPNOTSUPP;
+-		stage = "flow_max";
+-		goto unlock;
+-	}
+ 	if (entry) {
+ 		if (!ppe_offload_flow_stale(priv, entry)) {
+ 			ret = -EEXIST;
+@@ -3103,7 +3089,6 @@
+ 	}
+ 
+ 	ppe_dev->offload = priv;
+-	WRITE_ONCE(ppe_offload_global, priv);
+ 
+ 	return 0;
+ }
+@@ -3191,9 +3176,8 @@
+ 		return -ENOMEM;
+ 
+ 	mutex_lock(&priv->lock);
+-	seq_printf(seq, "flows %d flow_allow %u flow_max %u\n",
+-		   atomic_read(&priv->flow_table.nelems), READ_ONCE(ppe_offload_flow_allow),
+-		   READ_ONCE(ppe_offload_flow_max));
++	seq_printf(seq, "flows %d flow_allow %u\n",
++		   atomic_read(&priv->flow_table.nelems), READ_ONCE(ppe_offload_flow_allow));
+ 
+ 	rhashtable_walk_enter(&priv->flow_table, &iter);
+ 	rhashtable_walk_start(&iter);
+@@ -3251,13 +3235,26 @@
+ 				    ppe_dev->offload, &ppe_offload_dbg_flows_fops);
+ }
+ 
+-/* Delete every hardware flow the engine tracks; see flow_flush. */
+-static unsigned int ppe_offload_flush(struct ppe_offload_priv *priv)
++/**
++ * ppe_offload_flush_all() - Delete every hardware flow the engine tracks.
++ * @ppe_dev: PPE device.
++ *
++ * Their packets fall back to the software path; the flowtable offers
++ * them again on its next refresh. Used when the VLAN tables the flows
++ * name are about to change (ppe_vlan.c).
++ *
++ * Return: the number of flows deleted.
++ */
++unsigned int ppe_offload_flush_all(struct ppe_device *ppe_dev)
+ {
++	struct ppe_offload_priv *priv = ppe_dev->offload;
+ 	struct ppe_offload_flow_entry *entry;
+ 	struct rhashtable_iter iter;
+ 	unsigned int n = 0;
+ 
++	if (!priv)
++		return 0;
++
+ 	mutex_lock(&priv->lock);
+ 	for (;;) {
+ 		rhashtable_walk_enter(&priv->flow_table, &iter);
+@@ -3282,34 +3279,6 @@
+ 	return n;
+ }
+ 
+-static int ppe_offload_flush_set(const char *val, const struct kernel_param *kp)
+-{
+-	struct ppe_offload_priv *priv = READ_ONCE(ppe_offload_global);
+-	bool on;
+-	int ret;
+-
+-	ret = kstrtobool(val, &on);
+-	if (ret || !on)
+-		return ret;
+-
+-	if (!priv)
+-		return -ENODEV;
+-
+-	pr_info("ppe_offload: flushed %u hardware flows, %u left\n", ppe_offload_flush(priv),
+-		atomic_read(&priv->flow_table.nelems));
+-
+-	return 0;
+-}
+-
+-static const struct kernel_param_ops ppe_offload_flush_ops = {
+-	.set = ppe_offload_flush_set,
+-	.get = param_get_bool,
+-};
+-
+-static bool ppe_offload_flush_dummy;
+-module_param_cb(flow_flush, &ppe_offload_flush_ops, &ppe_offload_flush_dummy, 0644);
+-MODULE_PARM_DESC(flow_flush, "Experimental: write 1 to delete every hardware flow");
+-
+ /**
+  * ppe_offload_hw_flows() - Number of flows the engine tracks in hardware.
+  * @ppe_dev: PPE device.
+@@ -3343,6 +3312,5 @@
+ 	ppe_pub_ip_pool_destroy(ppe_dev, &priv->pub_ip_pool);
+ 	ppe_nexthop_pool_destroy(ppe_dev, &priv->nexthop_pool);
+ 	ppe_host_pool_destroy(ppe_dev, &priv->host_pool);
+-	WRITE_ONCE(ppe_offload_global, NULL);
+ 	ppe_dev->offload = NULL;
+ }
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_offload.h
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_offload.h
+@@ -19,6 +19,7 @@
+ 			  void *type_data);
+ 
+ unsigned int ppe_offload_hw_flows(struct ppe_device *ppe_dev);
++unsigned int ppe_offload_flush_all(struct ppe_device *ppe_dev);
+ void ppe_offload_debugfs_init(struct ppe_device *ppe_dev);
+ 
+ #endif

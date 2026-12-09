@@ -1,0 +1,275 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] net: ethernet: qualcomm: ppe: add VLAN translation, VSI and L3_VSI entries
+
+Add the register definitions and write helpers for the ingress VLAN
+translation rule and action tables (IPE VLAN block 0x11000/0x13000),
+the per-VSI egress tag mode (0x20800) and the VSI to L3 interface map
+(L3_VSI, 0x201148), plus a VSI write helper with learning off. Field
+layouts follow the IPQ PPE register descriptions; the addresses were
+checked against a register dump of the stock firmware on the IPQ5332.
+Nothing calls the helpers yet.
+
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/Makefile
++++ b/drivers/net/ethernet/qualcomm/ppe/Makefile
+@@ -4,7 +4,7 @@
+ #
+ 
+ obj-$(CONFIG_QCOM_PPE) += qcom-ppe.o
+-qcom-ppe-objs := ppe.o ppe_config.o ppe_debugfs.o ppe_port.o ppe_api.o ppe_flow.o ppe_host.o ppe_nexthop.o ppe_flow_ipv4.o ppe_flow_ipv6.o ppe_host_ipv4.o ppe_host_ipv6.o ppe_l3_if.o ppe_host_pool.o ppe_nexthop_pool.o ppe_pub_ip.o ppe_pub_ip_pool.o ppe_offload.o
++qcom-ppe-objs := ppe.o ppe_config.o ppe_debugfs.o ppe_port.o ppe_api.o ppe_flow.o ppe_host.o ppe_nexthop.o ppe_flow_ipv4.o ppe_flow_ipv6.o ppe_host_ipv4.o ppe_host_ipv6.o ppe_l3_if.o ppe_host_pool.o ppe_nexthop_pool.o ppe_pub_ip.o ppe_pub_ip_pool.o ppe_offload.o ppe_vlan.o
+ 
+ #EDMA
+ qcom-ppe-objs += edma.o edma_cfg_rx.o edma_cfg_tx.o edma_debugfs.o edma_port.o edma_rx.o edma_tx.o edma_ethtool.o
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_regs.h
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_regs.h
+@@ -158,6 +158,16 @@
+ #define PPE_EG_VLAN_TPID_CTPID			GENMASK(31, 16)
+ 
+ #define PPE_EG_BRIDGE_CONFIG_ADDR		0x20044
++
++/* Egress tag mode per VSI: two bits per port (0 untagged, 1 tagged,
++ * 2 unmodified, 3 untouched). Applies where the port's
++ * PPE_PORT_EG_VLAN_TBL_VSI_TAG_MODE_EN is set.
++ */
++#define PPE_EG_VSI_TAG_ADDR			0x20800
++#define PPE_EG_VSI_TAG_ENTRIES			64
++#define PPE_EG_VSI_TAG_INC			0x10
++#define PPE_EG_VSI_TAG_MODE_UNMODIFIED		2
++#define PPE_EG_VSI_TAG_PORT_MODE(port, mode)	((mode) << ((port) * 2))
+ #define PPE_EG_BRIDGE_CONFIG_QUEUE_CNT_EN	BIT(2)
+ 
+ /* PPE service code configuration on the egress direction. */
+@@ -198,6 +208,39 @@
+ #define PPE_MC_MTU_CTRL_TBL_TX_CNT_EN		BIT(16)
+ 
+ /* PPE VSI configurations */
++/* Ingress VLAN translation rule table (IPE VLAN block, 0xf000 + 0x2000).
++ * A rule matches on the source port bitmap and the S/C tag format and
++ * VID; the action at the same index can rewrite the tags and assign a
++ * VSI. Key format bits: 0 untagged, 1 priority tagged, 2 tagged; the
++ * C key format is split over the two words.
++ */
++#define PPE_XLT_RULE_TBL_ADDR			0x11000
++#define PPE_XLT_RULE_TBL_ENTRIES		128
++#define PPE_XLT_RULE_TBL_INC			0x10
++#define PPE_XLT_RULE_TBL_WORDS			4
++#define PPE_XLT_RULE_W0_VALID			BIT(0)
++#define PPE_XLT_RULE_W0_PORT_BITMAP		GENMASK(8, 1)
++#define PPE_XLT_RULE_W0_SKEY_FMT		GENMASK(11, 9)
++#define PPE_XLT_RULE_W0_CKEY_FMT_0		BIT(31)
++#define PPE_XLT_RULE_W1_CKEY_FMT_1		GENMASK(1, 0)
++#define PPE_XLT_RULE_W1_CKEY_VID_INCL		BIT(2)
++#define PPE_XLT_RULE_W1_CKEY_VID		GENMASK(14, 3)
++#define PPE_XLT_KEY_FMT_UNTAGGED		BIT(0)
++#define PPE_XLT_KEY_FMT_PRIORITY		BIT(1)
++#define PPE_XLT_KEY_FMT_TAGGED			BIT(2)
++
++#define PPE_XLT_ACTION_TBL_ADDR			0x13000
++#define PPE_XLT_ACTION_TBL_ENTRIES		128
++#define PPE_XLT_ACTION_TBL_INC			0x10
++#define PPE_XLT_ACTION_TBL_WORDS		3
++#define PPE_XLT_ACTION_W0_CVID_CMD		GENMASK(16, 15)
++#define PPE_XLT_ACTION_W1_VSI_CMD		BIT(11)
++#define PPE_XLT_ACTION_W1_VSI			GENMASK(17, 12)
++
++/* Per-port/VP ingress VLAN configuration (APPE), read only here. */
++#define PPE_VLAN_PORT_VP_TBL_ADDR		0x19000
++#define PPE_VLAN_PORT_VP_TBL_INC		0x10
++
+ #define PPE_VSI_TBL_ADDR			0x63800
+ #define PPE_VSI_TBL_ENTRIES			64
+ #define PPE_VSI_TBL_INC				0x10
+@@ -1382,6 +1425,13 @@
+  * IN_L3_IF_TBL_ADDRESS (0x6000, APPE), within this driver's
+  * already-mapped "IPE L3" regmap range (0x200000-0x2fffff).
+  */
++/* VSI to L3 interface. */
++#define PPE_L3_VSI_ADDR				0x201148
++#define PPE_L3_VSI_ENTRIES			64
++#define PPE_L3_VSI_INC				4
++#define PPE_L3_VSI_L3_IF_VALID			BIT(0)
++#define PPE_L3_VSI_L3_IF_INDEX			GENMASK(8, 1)
++
+ #define PPE_IN_L3_IF_TBL_ADDR			0x206000
+ #define PPE_IN_L3_IF_TBL_ENTRIES		256
+ #define PPE_IN_L3_IF_TBL_INC			0x10
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_vlan.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_vlan.c
+@@ -0,0 +1,150 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * PPE ingress VLAN translation, VSI and VSI-to-L3 interface entries.
++ *
++ * Field layouts follow the IPQ PPE register descriptions; see the
++ * comments next to the definitions in ppe_regs.h.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/bits.h>
++#include <linux/errno.h>
++#include <linux/if_vlan.h>
++#include <linux/regmap.h>
++
++#include "ppe.h"
++#include "ppe_config.h"
++#include "ppe_regs.h"
++#include "ppe_vlan.h"
++
++/**
++ * ppe_vlan_xlt_rule_set() - Write an ingress VLAN translation rule.
++ * @ppe_dev: PPE device.
++ * @index: Rule index.
++ * @port: PPE port the rule applies to.
++ * @cvid: C-VID the frame must carry (S tag absent, C tag present).
++ * @valid: false clears the entry.
++ *
++ * Return: 0 on success, negative error code otherwise.
++ */
++int ppe_vlan_xlt_rule_set(struct ppe_device *ppe_dev, u32 index, u32 port,
++			  u16 cvid, bool valid)
++{
++	u32 val[PPE_XLT_RULE_TBL_WORDS] = {};
++	u32 ckey = PPE_XLT_KEY_FMT_TAGGED;
++
++	if (index >= PPE_XLT_RULE_TBL_ENTRIES || port >= 8 || cvid >= VLAN_N_VID)
++		return -EINVAL;
++
++	if (valid) {
++		val[0] = PPE_XLT_RULE_W0_VALID;
++		val[0] |= FIELD_PREP(PPE_XLT_RULE_W0_PORT_BITMAP, BIT(port));
++		val[0] |= FIELD_PREP(PPE_XLT_RULE_W0_SKEY_FMT, PPE_XLT_KEY_FMT_UNTAGGED);
++		val[0] |= (ckey & BIT(0)) ? PPE_XLT_RULE_W0_CKEY_FMT_0 : 0;
++		val[1] = FIELD_PREP(PPE_XLT_RULE_W1_CKEY_FMT_1, ckey >> 1);
++		val[1] |= PPE_XLT_RULE_W1_CKEY_VID_INCL;
++		val[1] |= FIELD_PREP(PPE_XLT_RULE_W1_CKEY_VID, cvid);
++	}
++
++	return regmap_bulk_write(ppe_dev->regmap,
++				 PPE_XLT_RULE_TBL_ADDR + index * PPE_XLT_RULE_TBL_INC,
++				 val, ARRAY_SIZE(val));
++}
++
++/**
++ * ppe_vlan_xlt_action_set() - Write the action of an ingress translation rule.
++ * @ppe_dev: PPE device.
++ * @index: Rule index.
++ * @vsi: VSI to assign. The tags are left as they are.
++ *
++ * Return: 0 on success, negative error code otherwise.
++ */
++int ppe_vlan_xlt_action_set(struct ppe_device *ppe_dev, u32 index, u32 vsi)
++{
++	u32 val[PPE_XLT_ACTION_TBL_WORDS] = {};
++
++	if (index >= PPE_XLT_ACTION_TBL_ENTRIES ||
++	    vsi > FIELD_MAX(PPE_XLT_ACTION_W1_VSI))
++		return -EINVAL;
++
++	val[1] = PPE_XLT_ACTION_W1_VSI_CMD;
++	val[1] |= FIELD_PREP(PPE_XLT_ACTION_W1_VSI, vsi);
++
++	return regmap_bulk_write(ppe_dev->regmap,
++				 PPE_XLT_ACTION_TBL_ADDR + index * PPE_XLT_ACTION_TBL_INC,
++				 val, ARRAY_SIZE(val));
++}
++
++/**
++ * ppe_vlan_vsi_set() - Write a VSI with learning off.
++ * @ppe_dev: PPE device.
++ * @vsi: VSI index.
++ * @members: Member port bitmap.
++ * @flood: Port bitmap for unknown unicast, unknown multicast and broadcast.
++ *
++ * Return: 0 on success, negative error code otherwise.
++ */
++int ppe_vlan_vsi_set(struct ppe_device *ppe_dev, u32 vsi, u8 members,
++		     u8 flood)
++{
++	u32 val[2] = {};
++
++	if (vsi >= PPE_VSI_TBL_ENTRIES)
++		return -EINVAL;
++
++	PPE_VSI_SET_MEMBER_PORT_BITMAP(val, members);
++	PPE_VSI_SET_UUC_BITMAP(val, flood);
++	PPE_VSI_SET_UMC_BITMAP(val, flood);
++	PPE_VSI_SET_BC_BITMAP(val, flood);
++	PPE_VSI_SET_NEW_ADDR_LRN_EN(val, false);
++	PPE_VSI_SET_NEW_ADDR_FWD_CMD(val, PPE_ACTION_FORWARD);
++	PPE_VSI_SET_STATION_MOVE_LRN_EN(val, false);
++	PPE_VSI_SET_STATION_MOVE_FWD_CMD(val, PPE_ACTION_FORWARD);
++
++	return regmap_bulk_write(ppe_dev->regmap,
++				 PPE_VSI_TBL_ADDR + vsi * PPE_VSI_TBL_INC,
++				 val, ARRAY_SIZE(val));
++}
++
++/**
++ * ppe_vlan_eg_vsi_tag_set() - Write the per-port egress tag modes of a VSI.
++ * @ppe_dev: PPE device.
++ * @vsi: VSI index.
++ * @val: Two bits per port, see PPE_EG_VSI_TAG_PORT_MODE().
++ *
++ * Return: 0 on success, negative error code otherwise.
++ */
++int ppe_vlan_eg_vsi_tag_set(struct ppe_device *ppe_dev, u32 vsi, u32 val)
++{
++	if (vsi >= PPE_EG_VSI_TAG_ENTRIES)
++		return -EINVAL;
++
++	return regmap_write(ppe_dev->regmap,
++			    PPE_EG_VSI_TAG_ADDR + vsi * PPE_EG_VSI_TAG_INC, val);
++}
++
++/**
++ * ppe_vlan_l3_vsi_set() - Bind a VSI to an L3 interface.
++ * @ppe_dev: PPE device.
++ * @vsi: VSI index.
++ * @l3_if: L3 interface index.
++ * @valid: false clears the binding.
++ *
++ * Return: 0 on success, negative error code otherwise.
++ */
++int ppe_vlan_l3_vsi_set(struct ppe_device *ppe_dev, u32 vsi, u32 l3_if,
++			bool valid)
++{
++	u32 val = 0;
++
++	if (vsi >= PPE_L3_VSI_ENTRIES ||
++	    l3_if > FIELD_MAX(PPE_L3_VSI_L3_IF_INDEX))
++		return -EINVAL;
++
++	if (valid)
++		val = PPE_L3_VSI_L3_IF_VALID |
++		      FIELD_PREP(PPE_L3_VSI_L3_IF_INDEX, l3_if);
++
++	return regmap_write(ppe_dev->regmap,
++			    PPE_L3_VSI_ADDR + vsi * PPE_L3_VSI_INC, val);
++}
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_vlan.h
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_vlan.h
+@@ -0,0 +1,22 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * PPE ingress VLAN translation, VSI and VSI-to-L3 interface entries.
++ */
++
++#ifndef __PPE_VLAN_H__
++#define __PPE_VLAN_H__
++
++#include <linux/types.h>
++
++#include "ppe.h"
++
++int ppe_vlan_xlt_rule_set(struct ppe_device *ppe_dev, u32 index, u32 port,
++			  u16 cvid, bool valid);
++int ppe_vlan_xlt_action_set(struct ppe_device *ppe_dev, u32 index, u32 vsi);
++int ppe_vlan_vsi_set(struct ppe_device *ppe_dev, u32 vsi, u8 members,
++		     u8 flood);
++int ppe_vlan_eg_vsi_tag_set(struct ppe_device *ppe_dev, u32 vsi, u32 val);
++int ppe_vlan_l3_vsi_set(struct ppe_device *ppe_dev, u32 vsi, u32 l3_if,
++			bool valid);
++
++#endif

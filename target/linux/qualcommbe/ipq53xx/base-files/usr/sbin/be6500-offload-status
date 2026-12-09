@@ -28,7 +28,7 @@ grep -qs " $dbg " /proc/mounts || mount -t debugfs none $dbg
 		echo "${d##*/} $(cat $t) mtu $(cat $d/mtu)"
 	done
 	echo "== qcom_ppe"
-	for p in flow_offload vlan_xlt flow_allow; do
+	for p in flow_offload vlan_xlt flow_allow pcs_adpt_reset_after_clk; do
 		echo "$p $(cat $mod/$p 2>/dev/null)"
 	done
 	echo "== firewall"
@@ -57,7 +57,7 @@ grep -qs " $dbg " /proc/mounts || mount -t debugfs none $dbg
 	echo "== links"
 	ip link
 	echo "== kernel log"
-	dmesg | grep -iE 'qca8386|ppe_offload|vlan_xlt|be6500-offload|decode source|edma|qcom_ppe|CPU port receive|rcg didn|diag:' | tail -60
+	dmesg | grep -iE 'qca8386|ppe_offload|vlan_xlt|be6500-offload|decode source|edma|qcom_ppe|CPU port receive|PCS adapter|rcg didn|diag:' | tail -60
 } 2>&1 | sed -E \
 	-e 's/([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}/xx:xx:xx:xx:xx:xx/g' \
 	-e 's/([0-9]{1,3}\.){3}[0-9]{1,3}/x.x.x.x/g' \

@@ -1,0 +1,213 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] net: ethernet: qualcomm: ppe: remove hardware flows when their flowtable goes
+
+be6500-hwoffload. Our change to the Flint 3 flow engine by Kamil
+Bienkiewicz (ppe_offload.c).
+
+Hardware flows outlived their flowtable. An nf_tables commit that
+deletes a flowtable unregisters its hooks first, which unbinds the flow
+blocks, and frees the flowtable later (nf_tables_flowtable_destroy() ->
+nf_flow_table_free()): the FLOW_CLS_DESTROY its teardown sends then
+walks an empty block list and never reaches the driver. fw4 deletes and
+re-creates its flowtable on every reload, so after a reload conntrack
+showed no [HW_OFFLOAD] entry while the PPE kept every old flow, some
+idle for minutes. Such an entry keeps forwarding and translating packets
+of its 5-tuple with no conntrack entry and no rule check behind it:
+traffic a changed ruleset should stop, or a DNAT mapping of a closed
+connection, still passes in hardware.
+
+- When a flow block is unbound (direct, indirect, or the indirect
+  block's cleanup), delete every hardware flow. Flows of a flowtable
+  that is still bound come back with its next refresh, once their
+  packets cross the software path.
+- As a safety net, delete every hardware flow the flowtable has neither
+  refreshed (REPLACE) nor asked about (STATS) for 60 s; a live flow gets
+  a STATS request every few seconds from the flowtable's garbage
+  collector. Checked every 10 s.
+
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_offload.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_offload.c
+@@ -282,6 +282,10 @@
+ 	 */
+ 	unsigned long move_window;
+ 	unsigned int move_count;
++	/* Last REPLACE or STATS from the flowtable for this cookie, see
++	 * ppe_offload_reap_work() (be6500-hwoffload).
++	 */
++	unsigned long last_seen;
+ 	/* What the entry was programmed with, for the offload_flows debugfs
+ 	 * file (be6500-hwoffload).
+ 	 */
+@@ -365,6 +369,7 @@
+ 	struct workqueue_struct *fdb_wq;
+ 	struct notifier_block fdb_nb;
+ 	atomic_t fdb_moves;
++	struct delayed_work reap_work;
+ };
+ 
+ static LIST_HEAD(ppe_offload_block_cb_list);
+@@ -1566,6 +1571,7 @@
+ 				       ppe_offload_flow_ht_params);
+ 	if (entry) {
+ 		if (!ppe_offload_flow_stale(priv, entry)) {
++			entry->last_seen = jiffies;
+ 			ret = -EEXIST;
+ 			stage = "exists";
+ 			goto unlock;
+@@ -1776,6 +1782,7 @@
+ 	}
+ 
+ 	entry->lastused = jiffies;
++	entry->last_seen = jiffies;
+ 	ppe_offload_flow_own(priv, entry);
+ 
+ 	/* An unbridged port has no FDB to move the client with. */
+@@ -2353,6 +2360,7 @@
+ 		mutex_unlock(&priv->lock);
+ 		return -ENOENT;
+ 	}
++	entry->last_seen = jiffies;
+ 
+ 	ret = ppe_flow_counter_get(priv->ppe_dev, entry->flow_index, &packets, &bytes);
+ 	if (ret) {
+@@ -2423,6 +2431,25 @@
+ 	}
+ }
+ 
++/* A flowtable unbinds its blocks before it frees its flows (nf_tables
++ * commit: hooks unregistered first, nf_flow_table_free() later), so the
++ * FLOW_CLS_DESTROY its teardown sends reaches no block and the hardware
++ * entries would stay, still forwarding and translating, with no conntrack
++ * entry behind them. fw4 deletes and re-creates its flowtable on every
++ * reload. Drop every hardware flow when a block goes: flows of a
++ * flowtable that is still bound elsewhere come back with its next
++ * refresh (be6500-hwoffload).
++ */
++static void ppe_offload_unbind_flush(struct ppe_device *ppe_dev, struct net_device *netdev)
++{
++	unsigned int n;
++
++	n = ppe_offload_flush_all(ppe_dev);
++	if (n)
++		pr_info("ppe_offload: flowtable block on %s unbound, %u hardware flows removed\n",
++			netdev_name(netdev), n);
++}
++
+ static int ppe_offload_setup_tc_block(struct net_device *netdev,
+ 				       struct flow_block_offload *f)
+ {
+@@ -2466,6 +2493,8 @@
+ 			flow_block_cb_remove(block_cb, f);
+ 			list_del(&block_cb->driver_list);
+ 		}
++		ppe_offload_unbind_flush(((struct edma_port_priv *)netdev_priv(netdev))->ppe_port->ppe_dev,
++					 netdev);
+ 		return 0;
+ 	default:
+ 		return -EOPNOTSUPP;
+@@ -2548,6 +2577,7 @@
+ {
+ 	struct ppe_offload_indr_priv *indr_priv = cb_priv;
+ 
++	ppe_offload_unbind_flush(indr_priv->priv->ppe_dev, indr_priv->netdev);
+ 	list_del(&indr_priv->list);
+ 	kfree(indr_priv);
+ }
+@@ -2603,6 +2633,7 @@
+ 
+ 		flow_indr_block_cb_remove(block_cb, f);
+ 		list_del(&block_cb->driver_list);
++		ppe_offload_unbind_flush(priv->ppe_dev, netdev);
+ 		return 0;
+ 	default:
+ 		return -EOPNOTSUPP;
+@@ -3048,6 +3079,12 @@
+  *
+  * Return: 0 on success, a negative error code on failure.
+  */
++#define PPE_OFFLOAD_REAP_EVERY	(10 * HZ)
++#define PPE_OFFLOAD_REAP_AFTER	(60 * HZ)
++#define PPE_OFFLOAD_REAP_BATCH	32
++
++static void ppe_offload_reap_work(struct work_struct *work);
++
+ int ppe_offload_init(struct ppe_device *ppe_dev)
+ {
+ 	struct ppe_offload_priv *priv;
+@@ -3090,6 +3127,9 @@
+ 
+ 	ppe_dev->offload = priv;
+ 
++	INIT_DELAYED_WORK(&priv->reap_work, ppe_offload_reap_work);
++	queue_delayed_work(system_power_efficient_wq, &priv->reap_work, PPE_OFFLOAD_REAP_EVERY);
++
+ 	return 0;
+ }
+ 
+@@ -3279,6 +3319,56 @@
+ 	return n;
+ }
+ 
++/* Safety net for hardware flows the flowtable no longer knows about: a
++ * live flow gets a STATS request from the flowtable's garbage collector
++ * every few seconds (nf_flow_offload_gc_step(), once a second, whenever
++ * less than 90 % of its timeout is left), and REPLACE on every refresh.
++ * An entry nothing has asked about for PPE_OFFLOAD_REAP_AFTER is an
++ * orphan (its DESTROY was lost, e.g. racing a block unbind) and is
++ * deleted (be6500-hwoffload).
++ */
++
++static void ppe_offload_reap_work(struct work_struct *work)
++{
++	struct ppe_offload_priv *priv = container_of(to_delayed_work(work),
++						     struct ppe_offload_priv, reap_work);
++	struct ppe_offload_flow_entry *entry, *old[PPE_OFFLOAD_REAP_BATCH];
++	struct rhashtable_iter iter;
++	unsigned int i, n, total = 0;
++
++	mutex_lock(&priv->lock);
++	do {
++		n = 0;
++		rhashtable_walk_enter(&priv->flow_table, &iter);
++		rhashtable_walk_start(&iter);
++		while (n < PPE_OFFLOAD_REAP_BATCH) {
++			entry = rhashtable_walk_next(&iter);
++			if (IS_ERR(entry)) {
++				if (PTR_ERR(entry) == -EAGAIN)
++					continue;
++				break;
++			}
++			if (!entry)
++				break;
++			if (time_after(jiffies, entry->last_seen + PPE_OFFLOAD_REAP_AFTER))
++				old[n++] = entry;
++		}
++		rhashtable_walk_stop(&iter);
++		rhashtable_walk_exit(&iter);
++
++		for (i = 0; i < n; i++)
++			if (!ppe_offload_flow_forget(priv, old[i]))
++				total++;
++	} while (n == PPE_OFFLOAD_REAP_BATCH);
++	mutex_unlock(&priv->lock);
++
++	if (total)
++		pr_info_ratelimited("ppe_offload: removed %u hardware flows the flowtable no longer asks about\n",
++				    total);
++
++	queue_delayed_work(system_power_efficient_wq, &priv->reap_work, PPE_OFFLOAD_REAP_EVERY);
++}
++
+ /**
+  * ppe_offload_hw_flows() - Number of flows the engine tracks in hardware.
+  * @ppe_dev: PPE device.
+@@ -3299,6 +3389,7 @@
+ 	if (!priv)
+ 		return;
+ 
++	cancel_delayed_work_sync(&priv->reap_work);
+ 	flow_indr_dev_unregister(ppe_offload_indr_setup_tc_cb, priv,
+ 				  ppe_offload_indr_block_unbind);
+ 	/* No more moves once the flows below start going away. */

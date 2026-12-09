@@ -1,0 +1,37 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] net: ethernet: qualcomm: ppe: load the flow offload engine by default
+
+be6500-hwoffload, release candidate. Load the flow offload engine by
+default. Nothing is offloaded until the firewall's flowtable asks for
+hardware offload (flow_offloading_hw); flow_offload=0 in
+/etc/modules.d/qcom-ppe still leaves the engine out entirely.
+
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe.c
+@@ -313,15 +313,17 @@
+ 	return reset_control_deassert(rstc);
+ }
+ 
+-/* Hardware flow offload is off unless this is set when the module loads.
+- * Off means none of it runs: no offload state or TC hooks, no L3
+- * interface, MY_MAC or parser programming, no netdevice notifier, and
+- * the EDMA netdevices offer the same features and TX checks as without
+- * the offload code.
++/* The hardware flow offload engine is loaded unless this is cleared when
++ * the module loads (qcom-ppe flow_offload=0 in /etc/modules.d). Off means
++ * none of it runs: no offload state or TC hooks, no L3 interface, MY_MAC
++ * or parser programming, no netdevice notifier, and the EDMA netdevices
++ * offer the same features and TX checks as without the offload code.
++ * Loaded, it still offloads nothing until the firewall's flowtable asks
++ * for hardware offload (flow_offloading_hw).
+  */
+-bool ppe_flow_offload;
++bool ppe_flow_offload = true;
+ module_param_named(flow_offload, ppe_flow_offload, bool, 0444);
+-MODULE_PARM_DESC(flow_offload, "Enable PPE hardware flow offload (default: off)");
++MODULE_PARM_DESC(flow_offload, "Load the PPE hardware flow offload engine (default: on)");
+ 
+ static int qcom_ppe_probe(struct platform_device *pdev)
+ {

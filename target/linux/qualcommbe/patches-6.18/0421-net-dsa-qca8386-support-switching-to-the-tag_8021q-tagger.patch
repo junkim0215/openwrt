@@ -1,0 +1,277 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] net: dsa: qca8386: support switching to the tag_8021q tagger
+
+Let user space switch the tagger between the QCA header (default) and
+the generic 802.1Q tagger vsc73xx-8021q through
+/sys/class/net/<conduit>/dsa/tagging. DSA allows that only while the
+conduit and all user ports are down.
+
+With tag_8021q the switch marks the source port with the PVID of the
+ingress port (a VID per standalone port, the bridge VID for ports of a
+VLAN-unaware bridge) and the CPU addresses a port with its VID. For
+that the driver registers tag_8021q, sets the 802.1Q lookup of every
+port to secure mode and turns the QCA header off on the CPU port.
+Switching back undoes this, restores PVID 1 and flushes the VLAN table.
+
+Changing the tagger while a port is bridged is refused, and a
+VLAN-aware bridge is not offloaded with tag_8021q. Bridge join/leave
+under tag_8021q replace the standalone VID with the bridge VID and
+back, as dsa_tag_8021q_bridge_join()/_leave() do for other drivers.
+
+Select NET_DSA_TAG_VSC73XX_8021Q so the tagger is built in.
+
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/drivers/net/dsa/qca/Kconfig
++++ b/drivers/net/dsa/qca/Kconfig
+@@ -29,6 +29,7 @@
+ 	tristate "Qualcomm QCA8386 (Manhattan) Ethernet switch support"
+ 	depends on NET_DSA
+ 	select NET_DSA_TAG_QCA
++	select NET_DSA_TAG_VSC73XX_8021Q
+ 	select REGMAP
+ 	help
+ 	  This enables support for the Qualcomm QCA8386 ("Manhattan"/MHT)
+--- a/drivers/net/dsa/qca/qca8386.c
++++ b/drivers/net/dsa/qca/qca8386.c
+@@ -44,6 +44,7 @@
+ #include <linux/reset.h>
+ #include <linux/delay.h>
+ #include <linux/if_bridge.h>
++#include <linux/dsa/8021q.h>
+ 
+ /* ---- QCA8386 identity + indirect-MDIO access ---------------------------- */
+ 
+@@ -85,6 +86,7 @@
+ #define QCA8386_REG_PORT_HDR_CTRL(_i)		(0x9c + (_i) * 4)
+ #define   QCA8386_PORT_HDR_CTRL_RX_MASK		GENMASK(3, 2)
+ #define   QCA8386_PORT_HDR_CTRL_TX_MASK		GENMASK(1, 0)
++#define   QCA8386_PORT_HDR_CTRL_NONE		0
+ #define   QCA8386_PORT_HDR_CTRL_ALL		2
+ 
+ #define QCA8386_REG_GLOBAL_FW_CTRL0		0x620
+@@ -106,6 +108,9 @@
+ #define   QCA8386_PORT_LOOKUP_STATE_LEARNING	QCA8386_PORT_LOOKUP_STATE(0x3)
+ #define   QCA8386_PORT_LOOKUP_STATE_FORWARD	QCA8386_PORT_LOOKUP_STATE(0x4)
+ #define   QCA8386_PORT_LOOKUP_LEARN		BIT(20)
++#define   QCA8386_PORT_LOOKUP_VLAN_MODE_MASK	GENMASK(9, 8)
++#define   QCA8386_PORT_LOOKUP_VLAN_MODE_NONE	FIELD_PREP(QCA8386_PORT_LOOKUP_VLAN_MODE_MASK, 0x0)
++#define   QCA8386_PORT_LOOKUP_VLAN_MODE_SECURE	FIELD_PREP(QCA8386_PORT_LOOKUP_VLAN_MODE_MASK, 0x3)
+ 
+ #define QCA8386_PORT_VID_DEF			1
+ #define QCA8386_REG_PORT_VLAN_CTRL0(_i)		(0x420 + (_i) * 8)
+@@ -263,6 +268,8 @@
+ 	struct clk_bulk_data clks[QCA8386_NUM_CLKS];
+ 
+ 	struct mutex reg_mutex;
++	/* DSA_TAG_PROTO_QCA (default) or DSA_TAG_PROTO_VSC73XX_8021Q */
++	enum dsa_tag_protocol tag_proto;
+ 	u8 switch_id;
+ 	u8 switch_revision;
+ };
+@@ -880,7 +887,137 @@
+ qca8386_get_tag_protocol(struct dsa_switch *ds, int port,
+ 			 enum dsa_tag_protocol mp)
+ {
+-	return DSA_TAG_PROTO_QCA;
++	struct qca8386_priv *priv = ds->priv;
++
++	return priv->tag_proto;
++}
++
++/* ---- tagger switch: QCA header <-> tag_8021q ----------------------------
++ *
++ * The default stays the QCA header tagger; nothing below runs unless user
++ * space writes "vsc73xx-8021q" to /sys/class/net/<conduit>/dsa/tagging
++ * (DSA allows that only while the conduit and every user port are down).
++ *
++ * With tag_8021q the switch tags every frame towards the CPU with the PVID
++ * of its ingress port (a per-port VID from tag_8021q, or the bridge VID for
++ * ports in a VLAN-unaware bridge), and the CPU sends with the VID of the
++ * target port. The switch therefore needs: the VLAN table filled by
++ * tag_8021q, 802.1Q lookup in secure mode on every port so the VID decides
++ * the destination, and no QCA header on the CPU port.
++ *
++ * Changing the tagger while a port is bridged is refused: the ports would
++ * keep a VID the new tagger does not send with. VLAN-aware bridges are not
++ * supported with tag_8021q.
++ */
++
++static int qca8386_cpu_hdr_set(struct qca8386_priv *priv, u32 mode)
++{
++	return qca8386_rmw(priv, QCA8386_REG_PORT_HDR_CTRL(QCA8386_CPU_PORT),
++			   QCA8386_PORT_HDR_CTRL_RX_MASK | QCA8386_PORT_HDR_CTRL_TX_MASK,
++			   FIELD_PREP(QCA8386_PORT_HDR_CTRL_RX_MASK, mode) |
++			   FIELD_PREP(QCA8386_PORT_HDR_CTRL_TX_MASK, mode));
++}
++
++static int qca8386_lookup_vlan_mode_set(struct qca8386_priv *priv, u32 mode)
++{
++	struct dsa_port *dp;
++	int ret;
++
++	dsa_switch_for_each_available_port(dp, priv->ds) {
++		ret = qca8386_rmw(priv, QCA8386_PORT_LOOKUP_CTRL(dp->index),
++				  QCA8386_PORT_LOOKUP_VLAN_MODE_MASK, mode);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++static int qca8386_tag_8021q_enable(struct qca8386_priv *priv)
++{
++	struct dsa_switch *ds = priv->ds;
++	int ret;
++
++	ret = dsa_tag_8021q_register(ds, htons(ETH_P_8021Q));
++	if (ret)
++		return ret;
++
++	ret = qca8386_lookup_vlan_mode_set(priv, QCA8386_PORT_LOOKUP_VLAN_MODE_SECURE);
++	if (ret)
++		goto err_lookup;
++
++	ret = qca8386_cpu_hdr_set(priv, QCA8386_PORT_HDR_CTRL_NONE);
++	if (ret)
++		goto err_lookup;
++
++	return 0;
++
++err_lookup:
++	qca8386_lookup_vlan_mode_set(priv, QCA8386_PORT_LOOKUP_VLAN_MODE_NONE);
++	dsa_tag_8021q_unregister(ds);
++	return ret;
++}
++
++static void qca8386_tag_8021q_disable(struct qca8386_priv *priv)
++{
++	struct dsa_switch *ds = priv->ds;
++	struct dsa_port *dp;
++	int ret;
++
++	ret = qca8386_cpu_hdr_set(priv, QCA8386_PORT_HDR_CTRL_ALL);
++	ret |= qca8386_lookup_vlan_mode_set(priv, QCA8386_PORT_LOOKUP_VLAN_MODE_NONE);
++
++	dsa_tag_8021q_unregister(ds);
++
++	/* Back to the PVID setup() gives every user port. */
++	dsa_switch_for_each_user_port(dp, ds)
++		ret |= qca8386_port_pvid_set(priv, dp->index, QCA8386_PORT_VID_DEF);
++
++	mutex_lock(&priv->reg_mutex);
++	ret |= qca8386_vlan_access(priv, QCA8386_VLAN_FLUSH, 0);
++	mutex_unlock(&priv->reg_mutex);
++
++	if (ret)
++		dev_err(priv->dev, "restoring the QCA tagger setup failed\n");
++}
++
++static int qca8386_change_tag_protocol(struct dsa_switch *ds,
++				       enum dsa_tag_protocol proto)
++{
++	struct qca8386_priv *priv = ds->priv;
++	struct dsa_port *dp;
++	int ret;
++
++	if (proto != DSA_TAG_PROTO_QCA && proto != DSA_TAG_PROTO_VSC73XX_8021Q)
++		return -EPROTONOSUPPORT;
++
++	if (proto == priv->tag_proto)
++		return 0;
++
++	dsa_switch_for_each_user_port(dp, ds) {
++		if (dsa_port_bridge_dev_get(dp)) {
++			dev_err(priv->dev,
++				"port %d is bridged: take it out of the bridge before changing the tagger\n",
++				dp->index);
++			return -EBUSY;
++		}
++	}
++
++	if (proto == DSA_TAG_PROTO_VSC73XX_8021Q) {
++		ret = qca8386_tag_8021q_enable(priv);
++		if (ret) {
++			dev_err(priv->dev, "switching to tag_8021q failed: %d\n", ret);
++			return ret;
++		}
++	} else {
++		qca8386_tag_8021q_disable(priv);
++	}
++
++	priv->tag_proto = proto;
++	dev_info(priv->dev, "tagger: %s\n",
++		 proto == DSA_TAG_PROTO_QCA ? "qca" : "vsc73xx-8021q");
++
++	return 0;
+ }
+ 
+ static int qca8386_setup(struct dsa_switch *ds)
+@@ -1068,8 +1205,26 @@
+ 				    struct netlink_ext_ack *extack)
+ {
+ 	struct qca8386_priv *priv = ds->priv;
++	int ret;
+ 
+-	return qca8386_update_port_member(priv, port, bridge.dev, true);
++	if (priv->tag_proto != DSA_TAG_PROTO_VSC73XX_8021Q)
++		return qca8386_update_port_member(priv, port, bridge.dev, true);
++
++	if (br_vlan_enabled(bridge.dev)) {
++		NL_SET_ERR_MSG_MOD(extack,
++				   "VLAN-aware bridging is not supported with tag_8021q");
++		return -EOPNOTSUPP;
++	}
++
++	ret = dsa_tag_8021q_bridge_join(ds, port, bridge, tx_fwd_offload, extack);
++	if (ret)
++		return ret;
++
++	ret = qca8386_update_port_member(priv, port, bridge.dev, true);
++	if (ret)
++		dsa_tag_8021q_bridge_leave(ds, port, bridge);
++
++	return ret;
+ }
+ 
+ static void qca8386_port_bridge_leave(struct dsa_switch *ds, int port,
+@@ -1083,6 +1238,9 @@
+ 		dev_err(priv->dev,
+ 			"failed to update port member on bridge leave: %d\n",
+ 			ret);
++
++	if (priv->tag_proto == DSA_TAG_PROTO_VSC73XX_8021Q)
++		dsa_tag_8021q_bridge_leave(ds, port, bridge);
+ }
+ 
+ static void qca8386_phylink_get_caps(struct dsa_switch *ds, int port,
+@@ -1234,6 +1392,12 @@
+ {
+ 	struct qca8386_priv *priv = ds->priv;
+ 
++	if (ds->tag_8021q_ctx) {
++		rtnl_lock();
++		dsa_tag_8021q_unregister(ds);
++		rtnl_unlock();
++	}
++
+ 	clk_bulk_disable_unprepare(QCA8386_NUM_CLKS, priv->clks);
+ }
+ 
+@@ -1280,6 +1444,7 @@
+ 
+ static const struct dsa_switch_ops qca8386_switch_ops = {
+ 	.get_tag_protocol	= qca8386_get_tag_protocol,
++	.change_tag_protocol	= qca8386_change_tag_protocol,
+ 	.setup			= qca8386_setup,
+ 	.teardown		= qca8386_teardown,
+ 	.phylink_get_caps	= qca8386_phylink_get_caps,
+@@ -1346,6 +1511,7 @@
+ 	}
+ 
+ 	mutex_init(&priv->reg_mutex);
++	priv->tag_proto = DSA_TAG_PROTO_QCA;
+ 
+ 	ret = qca8386_read_switch_id(priv);
+ 	if (ret)

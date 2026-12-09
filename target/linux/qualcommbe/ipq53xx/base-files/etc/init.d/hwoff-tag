@@ -1,0 +1,76 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Experimental (be6500-hwoffload): one-shot DSA tagger switch.
+# /etc/hwoff-tag present: switch the switch tagger to vsc73xx-8021q
+# before network starts. The flag is removed (and synced) first, so a
+# power cycle always boots with the default QCA tagger. On any failure
+# the boot continues with the QCA tagger. Result in /root/h1-tag.txt and
+# dmesg; /usr/sbin/hwoff-h1-log records the state 60 s and 180 s later.
+#
+# Runs after kmodloader (boot, START=10) has loaded qcom-ppe, which
+# provides the conduit, and before network (START=20): DSA changes the
+# tagger only while the conduit and all user ports are down.
+
+START=15
+
+hwoff_log() {
+	echo "hwoff-tag: $*" > /dev/kmsg
+	echo "$(cut -d' ' -f1 /proc/uptime) $*" >> /root/h1-tag.txt
+}
+
+boot() {
+	local t f c ifx d n old new
+
+	[ -e /etc/hwoff-tag ] || return 0
+	rm -f /etc/hwoff-tag
+	sync
+
+	echo "== tag switch, boot at $(date '+%F %T')" >> /root/h1-tag.txt
+	( sleep 60; /usr/sbin/hwoff-h1-log 60; sleep 120; /usr/sbin/hwoff-h1-log 180 ) \
+		</dev/null >/dev/null 2>&1 &
+
+	# The conduit appears once qcom-ppe has probed and DSA has bound.
+	n=0
+	f=
+	while [ $n -lt 30 ]; do
+		for t in /sys/class/net/*/dsa/tagging; do
+			[ -e "$t" ] && f="$t"
+		done
+		[ -n "$f" ] && break
+		sleep 1
+		n=$((n + 1))
+	done
+	if [ -z "$f" ]; then
+		hwoff_log "no DSA conduit after 30 s, staying on the default tagger"
+		return 0
+	fi
+
+	c="${f#/sys/class/net/}"
+	c="${c%%/*}"
+	ifx="$(cat /sys/class/net/$c/ifindex)"
+	old="$(cat "$f")"
+
+	# User ports have the conduit as their link; take them and the
+	# conduit down (nothing should be up yet).
+	for d in /sys/class/net/*; do
+		[ "$(cat $d/iflink 2>/dev/null)" = "$ifx" ] || continue
+		[ "${d##*/}" = "$c" ] && continue
+		ip link set dev "${d##*/}" down
+	done
+	ip link set dev "$c" down
+
+	if ! echo vsc73xx-8021q > "$f" 2>/dev/null; then
+		hwoff_log "switch $c $old -> vsc73xx-8021q failed, staying on $(cat "$f")"
+		return 0
+	fi
+	new="$(cat "$f")"
+
+	# The driver has no port_change_mtu, so DSA leaves the conduit MTU at
+	# 1500 + the QCA header (2). The 802.1Q tag needs 4.
+	if ip link set dev "$c" mtu 1504; then
+		hwoff_log "switched $c $old -> $new, conduit mtu 1504"
+	else
+		hwoff_log "switched $c $old -> $new, conduit mtu 1504 FAILED ($(cat /sys/class/net/$c/mtu))"
+	fi
+}

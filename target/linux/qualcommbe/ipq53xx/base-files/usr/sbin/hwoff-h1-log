@@ -1,0 +1,51 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Experimental (be6500-hwoffload h1): snapshot of the switch and network
+# state after a tagger-armed boot, to /root/h1-log-<n>.txt (next free n).
+# MAC addresses are masked; the gateway address is not printed.
+# Usage: hwoff-h1-log <seconds after the switch>
+
+n=1
+while [ -e /root/h1-log-$n.txt ]; do
+	n=$((n + 1))
+done
+out=/root/h1-log-$n.txt
+dbg=/sys/kernel/debug/qca8386
+
+grep -qs ' /sys/kernel/debug ' /proc/mounts ||
+	mount -t debugfs none /sys/kernel/debug
+
+{
+	echo "== h1-log $n: $1 s after the tag switch, uptime $(cut -d' ' -f1 /proc/uptime)"
+	echo "== /root/h1-tag.txt"
+	cat /root/h1-tag.txt
+	echo "== tagging / mtu"
+	for t in /sys/class/net/*/dsa/tagging; do
+		d="${t%/dsa/tagging}"
+		echo "${d##*/} $(cat $t) mtu $(cat $d/mtu)"
+	done
+	echo "== br-lan vlan_filtering"
+	cat /sys/class/net/br-lan/bridge/vlan_filtering
+	echo "== bridge vlan"
+	bridge vlan show
+	echo "== qca8386 ports"
+	cat $dbg/ports
+	echo "== qca8386 vtu"
+	cat $dbg/vtu
+	echo "== links"
+	ip link
+	echo "== /proc/net/dev"
+	cat /proc/net/dev
+	echo "== ping gateway (5 x 56, 3 x 1472)"
+	gw="$(ip route | awk '/^default via /{print $3; exit}')"
+	if [ -n "$gw" ]; then
+		ping -c 5 -W 2 "$gw" 2>&1 | tail -2
+		ping -c 3 -W 2 -s 1472 "$gw" 2>&1 | tail -2
+	else
+		echo "no IPv4 default route"
+	fi
+	echo "== dmesg"
+	dmesg
+} 2>&1 | sed -E 's/([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}/xx:xx:xx:xx:xx:xx/g' > "$out"
+sync

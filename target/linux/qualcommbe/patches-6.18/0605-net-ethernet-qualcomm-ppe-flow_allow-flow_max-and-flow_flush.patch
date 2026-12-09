@@ -1,0 +1,156 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] net: ethernet: qualcomm: ppe: flow_allow, flow_max and flow_flush
+
+Experimental, be6500-hwoffload. Our change to the Flint 3 flow engine
+by Kamil Bienkiewicz (ppe_offload.c).
+
+Parameters for bringing hardware flows up step by step:
+- flow_allow (default 1): bitmask of the flow kinds allowed in
+  hardware, bit 0 IPv4 SNAT, bit 1 IPv4 DNAT, bit 2 IPv6 routed;
+- flow_max (default 32): no new hardware flow beyond this many;
+- flow_flush: writing 1 deletes every hardware flow; their packets
+  fall back to the software path.
+
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_offload.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_offload.c
+@@ -356,6 +356,29 @@
+ 
+ static LIST_HEAD(ppe_offload_block_cb_list);
+ 
++/* Experimental limits for bringing the offload up step by step
++ * (be6500-hwoffload). flow_allow is a bitmask of the flow kinds that may
++ * go to hardware; anything else stays in software (declined). flow_max
++ * caps the number of hardware flows. Both apply to new flows only.
++ * Writing 1 to flow_flush deletes every hardware flow (their packets go
++ * back to the software path; with flow_allow cleared first they stay
++ * there).
++ */
++#define PPE_OFFLOAD_ALLOW_SNAT	BIT(0)
++#define PPE_OFFLOAD_ALLOW_DNAT	BIT(1)
++#define PPE_OFFLOAD_ALLOW_IPV6	BIT(2)
++
++static unsigned int ppe_offload_flow_allow = PPE_OFFLOAD_ALLOW_SNAT;
++module_param_named(flow_allow, ppe_offload_flow_allow, uint, 0644);
++MODULE_PARM_DESC(flow_allow,
++		 "Experimental: flow kinds allowed in hardware, bit 0 IPv4 SNAT, bit 1 IPv4 DNAT, bit 2 IPv6 routed (default 1)");
++
++static unsigned int ppe_offload_flow_max = 32;
++module_param_named(flow_max, ppe_offload_flow_max, uint, 0644);
++MODULE_PARM_DESC(flow_max, "Experimental: maximum number of hardware flows (default 32)");
++
++static struct ppe_offload_priv *ppe_offload_global;
++
+ /* Local, zero-seeded accumulator for a FLOW_ACTION_MANGLE targeting
+  * the Ethernet header: the kernel emits up to three 4-byte masked
+  * mangles across the 12-byte dst+src region (at offsets 0, 4 and 8;
+@@ -1489,6 +1512,13 @@
+ 					    &new_dst, ntohs(l4.dest));
+ 	}
+ 
++	if (ipv6 && !(READ_ONCE(ppe_offload_flow_allow) & PPE_OFFLOAD_ALLOW_IPV6))
++		return ppe_offload_decline("ipv6 not allowed by flow_allow");
++	if (!ipv6 && snat && !(READ_ONCE(ppe_offload_flow_allow) & PPE_OFFLOAD_ALLOW_SNAT))
++		return ppe_offload_decline("snat not allowed by flow_allow");
++	if (!ipv6 && !snat && !(READ_ONCE(ppe_offload_flow_allow) & PPE_OFFLOAD_ALLOW_DNAT))
++		return ppe_offload_decline("dnat not allowed by flow_allow");
++
+ 	/* eth.bytes is {h_dest[6], h_source[6]}. The new source half
+ 	 * must be this egress port's own MAC -- if it isn't, either
+ 	 * this isn't the flow we think it is or the port's L3_IF entry
+@@ -1528,6 +1558,13 @@
+ 
+ 	entry = rhashtable_lookup_fast(&priv->flow_table, &cls->cookie,
+ 				       ppe_offload_flow_ht_params);
++	if (!entry &&
++	    atomic_read(&priv->flow_table.nelems) >= READ_ONCE(ppe_offload_flow_max)) {
++		pr_info_once("ppe_offload: flow_max reached, further flows stay in software\n");
++		ret = -EOPNOTSUPP;
++		stage = "flow_max";
++		goto unlock;
++	}
+ 	if (entry) {
+ 		if (!ppe_offload_flow_stale(priv, entry)) {
+ 			ret = -EEXIST;
+@@ -3045,6 +3082,7 @@
+ 	}
+ 
+ 	ppe_dev->offload = priv;
++	WRITE_ONCE(ppe_offload_global, priv);
+ 
+ 	return 0;
+ }
+@@ -3100,6 +3138,65 @@
+  * ppe_offload_destroy() - Tear down PPE hardware flow-offload state.
+  * @ppe_dev: PPE device.
+  */
++/* Delete every hardware flow the engine tracks; see flow_flush. */
++static unsigned int ppe_offload_flush(struct ppe_offload_priv *priv)
++{
++	struct ppe_offload_flow_entry *entry;
++	struct rhashtable_iter iter;
++	unsigned int n = 0;
++
++	mutex_lock(&priv->lock);
++	for (;;) {
++		rhashtable_walk_enter(&priv->flow_table, &iter);
++		rhashtable_walk_start(&iter);
++		do {
++			entry = rhashtable_walk_next(&iter);
++		} while (IS_ERR(entry) && PTR_ERR(entry) == -EAGAIN);
++		rhashtable_walk_stop(&iter);
++		rhashtable_walk_exit(&iter);
++
++		if (IS_ERR_OR_NULL(entry))
++			break;
++		if (ppe_offload_flow_forget(priv, entry)) {
++			pr_warn("ppe_offload: flush: deleting flow entry %u failed\n",
++				entry->flow_index);
++			break;
++		}
++		n++;
++	}
++	mutex_unlock(&priv->lock);
++
++	return n;
++}
++
++static int ppe_offload_flush_set(const char *val, const struct kernel_param *kp)
++{
++	struct ppe_offload_priv *priv = READ_ONCE(ppe_offload_global);
++	bool on;
++	int ret;
++
++	ret = kstrtobool(val, &on);
++	if (ret || !on)
++		return ret;
++
++	if (!priv)
++		return -ENODEV;
++
++	pr_info("ppe_offload: flushed %u hardware flows, %u left\n", ppe_offload_flush(priv),
++		atomic_read(&priv->flow_table.nelems));
++
++	return 0;
++}
++
++static const struct kernel_param_ops ppe_offload_flush_ops = {
++	.set = ppe_offload_flush_set,
++	.get = param_get_bool,
++};
++
++static bool ppe_offload_flush_dummy;
++module_param_cb(flow_flush, &ppe_offload_flush_ops, &ppe_offload_flush_dummy, 0644);
++MODULE_PARM_DESC(flow_flush, "Experimental: write 1 to delete every hardware flow");
++
+ /**
+  * ppe_offload_hw_flows() - Number of flows the engine tracks in hardware.
+  * @ppe_dev: PPE device.
+@@ -3133,5 +3230,6 @@
+ 	ppe_pub_ip_pool_destroy(ppe_dev, &priv->pub_ip_pool);
+ 	ppe_nexthop_pool_destroy(ppe_dev, &priv->nexthop_pool);
+ 	ppe_host_pool_destroy(ppe_dev, &priv->host_pool);
++	WRITE_ONCE(ppe_offload_global, NULL);
+ 	ppe_dev->offload = NULL;
+ }

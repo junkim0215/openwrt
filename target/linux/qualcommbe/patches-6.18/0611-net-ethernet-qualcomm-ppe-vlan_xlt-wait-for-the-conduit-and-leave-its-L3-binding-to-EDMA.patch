@@ -1,0 +1,184 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] net: ethernet: qualcomm: ppe: vlan_xlt: wait for the conduit, leave its L3 binding to EDMA
+
+At boot the VLAN tables were first put in place about six seconds
+before netifd opened the conduit, with one map per standalone VID (the
+bridge did not exist yet), and replaced by the final maps a few seconds
+later. The first install saved the conduit port's L3_VP_PORT entry
+before EDMA bound it to the port's L3 interface, and the replacement
+put that stale word back. While the tables stay in place the port is
+unbound anyway, but once they are taken out (bridge change, network
+restart, a configuration the tables cannot express) the port was left
+without its L3 interface.
+
+- Only reconcile while the conduit is running; its UP and DOWN are now
+  events too. The tables appear once, after the conduit and the bridge
+  are up.
+- Do not save and restore L3_VP_PORT. It belongs to the EDMA port,
+  which binds it in edma_port_l3_if_update() (at registration and on
+  every MTU or MAC change): on removal bind it to the port's own L3
+  interface as EDMA does (only with flow_offload), and while the tables
+  are in place take it out again after an MTU change (NETDEV_CHANGEMTU
+  is an event now).
+
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_vlan.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_vlan.c
+@@ -10,9 +10,12 @@
+  * VSI and an L3 interface, so that the flow engine can tell the LAN and
+  * the WAN apart although they share one PPE port. The tables follow the
+  * DSA configuration by themselves (netdevice notifier, see
+- * ppe_vlan_reconcile()); qcom_ppe.vlan_xlt only reports whether they
+- * are in place. Every word written is saved first and put back when the
+- * configuration changes or goes away.
++ * ppe_vlan_reconcile()), once the conduit is running; qcom_ppe.vlan_xlt
++ * only reports whether they are in place. Every word written is saved
++ * first and put back when the configuration changes or goes away, except
++ * the conduit port's L3_VP_PORT entry, which belongs to the EDMA port
++ * (edma_port_l3_if_update() rewrites it on MTU and MAC changes): it is
++ * re-bound to the port's own L3 interface instead.
+  *
+  * Per PVID (rule n, VSI 1 + n, L3 interface 32 + n):
+  * - rule: PPE port of the conduit, S untagged, C tagged with the PVID;
+@@ -205,10 +208,9 @@
+ #define PPE_VLAN_L3_IF_BASE	32
+ #define PPE_VLAN_MY_MAC_BASE	4
+ /* Per map: VSI, EG_VSI_TAG, L3_VSI, MY_MAC, IN_L3_IF, EG_L3_IF, action,
+- * rule; plus L3_VP_PORT once.
++ * rule.
+  */
+ #define PPE_VLAN_SAVED_PER_MAP	8
+-#define PPE_VLAN_SAVED_GLOBAL	1
+ #define PPE_VLAN_MAX_WORDS	4
+ /* Let a burst of netdevice events (bridge setup, network restart)
+  * settle before the tables are looked at.
+@@ -240,8 +242,7 @@
+ 	int n_maps;
+ 	struct ppe_vlan_map maps[PPE_VLAN_MAX_MAPS];
+ 	int n_saved;
+-	struct ppe_vlan_saved saved[PPE_VLAN_MAX_MAPS * PPE_VLAN_SAVED_PER_MAP +
+-				   PPE_VLAN_SAVED_GLOBAL];
++	struct ppe_vlan_saved saved[PPE_VLAN_MAX_MAPS * PPE_VLAN_SAVED_PER_MAP];
+ 	/* Why the tables are not in place, for debugfs. */
+ 	const char *reason;
+ 	unsigned int changes;
+@@ -429,6 +430,29 @@
+  * the map lock first), the hardware flows that name them go, then the
+  * saved words come back.
+  */
++/* Give the conduit port back the binding the EDMA port keeps
++ * (edma_port_l3_if_update(): its own L3 interface, only with
++ * flow_offload). Called with rtnl held. If the conduit is gone, so is
++ * its binding (edma_port_destroy()).
++ */
++static int ppe_vlan_rebind_port(void)
++{
++	struct edma_port_priv *port_priv;
++	struct net_device *conduit;
++
++	conduit = __dev_get_by_name(&init_net, ppe_vlan.conduit);
++	if (!conduit || !edma_port_is_edma_netdev(conduit))
++		return 0;
++
++	port_priv = netdev_priv(conduit);
++	if (port_priv->ppe_port->port_id != ppe_vlan.port)
++		return 0;
++
++	return ppe_l3_if_port_bind(ppe_vlan.ppe_dev, ppe_vlan.port,
++				   ppe_flow_offload ? port_priv->l3_if_index : 0,
++				   ppe_flow_offload);
++}
++
+ static void ppe_vlan_remove(void)
+ {
+ 	unsigned int flushed;
+@@ -443,6 +467,7 @@
+ 
+ 	flushed = ppe_offload_flush_all(ppe_vlan.ppe_dev);
+ 	ret = ppe_vlan_restore();
++	ret |= ppe_vlan_rebind_port();
+ 	ppe_vlan.n_maps = 0;
+ 	pr_info("qcom_ppe: vlan_xlt: tables removed (%u hardware flows flushed)%s\n",
+ 		flushed, ret ? ", restore errors" : "");
+@@ -461,10 +486,11 @@
+ 	memcpy(ppe_vlan.maps, maps, n * sizeof(*maps));
+ 	ppe_vlan.n_maps = n;
+ 
+-	/* Save everything first, in the order it is written below. */
++	/* Save everything first, in the order it is written below; not
++	 * L3_VP_PORT, see ppe_vlan_rebind_port().
++	 */
+ 	ppe_vlan.n_saved = 0;
+-	ret = ppe_vlan_save(PPE_L3_VP_PORT_TBL_ADDR + ppe_vlan.port * PPE_L3_VP_PORT_TBL_INC,
+-			    PPE_L3_VP_PORT_TBL_WORDS);
++	ret = 0;
+ 	for (i = 0; !ret && i < n; i++) {
+ 		m = &ppe_vlan.maps[i];
+ 		ret = ppe_vlan_save(PPE_VSI_TBL_ADDR + m->vsi * PPE_VSI_TBL_INC, 2);
+@@ -490,6 +516,7 @@
+ 		ret = ppe_vlan_write_map(&ppe_vlan.maps[i]);
+ 	if (ret) {
+ 		ppe_vlan_restore();
++		ppe_vlan_rebind_port();
+ 		ppe_vlan.n_maps = 0;
+ 		return ret;
+ 	}
+@@ -522,17 +549,29 @@
+ 	if (!conduit) {
+ 		reason = "no EDMA conduit with the vsc73xx-8021q tagger";
+ 		n = 0;
++	} else if (!netif_running(conduit)) {
++		/* Not before the conduit is up: until then the user ports
++		 * and the bridge are still being set up (the maps would be
++		 * replaced a few seconds later), and nothing passes anyway.
++		 */
++		reason = "conduit not running";
++		n = 0;
+ 	} else {
+ 		n = ppe_vlan_collect(conduit, want, &reason);
+ 		if (n < 0)
+ 			n = 0;
+ 	}
+ 
+-	/* Nothing changed: same conduit, PVIDs, names and MACs. */
++	/* Nothing changed: same conduit, PVIDs, names and MACs. The EDMA
++	 * port binds itself again on an MTU or MAC change of the conduit;
++	 * take it out again (a no-op when it is still out).
++	 */
+ 	if (ppe_vlan.applied && n == ppe_vlan.n_maps && conduit &&
+ 	    !strcmp(conduit->name, ppe_vlan.conduit) &&
+-	    !memcmp(want, ppe_vlan.maps, n * sizeof(*want)))
++	    !memcmp(want, ppe_vlan.maps, n * sizeof(*want))) {
++		ppe_l3_if_port_bind(ppe_vlan.ppe_dev, ppe_vlan.port, 0, false);
+ 		return;
++	}
+ 	if (!ppe_vlan.applied && !n) {
+ 		ppe_vlan.reason = reason;
+ 		return;
+@@ -589,9 +628,11 @@
+ 
+ /* Events after which the PVIDs, the names or the MACs may differ:
+  * a port joining or leaving a bridge (CHANGEUPPER, also on a network
+- * restart and bridge deletion), a device appearing, going away or coming
+- * up (DSA user ports and the bridge at boot), and a MAC change. Link
+- * state and MTU do not change any table, see the debugfs note.
++ * restart and bridge deletion), a device appearing, going away, coming
++ * up or going down (the conduit gates everything, the DSA user ports and
++ * the bridge at boot), and a MAC change. MTU: only for the conduit's
++ * L3_VP_PORT binding (see ppe_vlan_reconcile()). Link state does not
++ * change any table.
+  */
+ static int ppe_vlan_netdev_event(struct notifier_block *nb, unsigned long event,
+ 				 void *ptr)
+@@ -602,8 +643,10 @@
+ 	case NETDEV_REGISTER:
+ 	case NETDEV_UNREGISTER:
+ 	case NETDEV_UP:
++	case NETDEV_DOWN:
+ 	case NETDEV_CHANGEUPPER:
+ 	case NETDEV_CHANGEADDR:
++	case NETDEV_CHANGEMTU:
+ 		break;
+ 	default:
+ 		return NOTIFY_DONE;

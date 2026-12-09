@@ -1,0 +1,158 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] net: ethernet: qualcomm: ppe: dump the vlan_xlt tables in debugfs
+
+Experimental. /sys/kernel/debug/ppe/vlan_xlt shows the vlan_xlt state
+and maps and the raw words of every entry vlan_xlt may write (XLT rule
+and action 0-3, EG_VSI_TAG/VSI/L3_VSI 0-4, ingress/egress L3
+interface 32-35, MAC words masked) plus related read-only entries, one
+line per entry with the absolute address, in the format of the devmem
+dump helper used on the stock firmware.
+
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_vlan.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_vlan.c
+@@ -27,6 +27,7 @@
+ 
+ #include <linux/bitfield.h>
+ #include <linux/bits.h>
++#include <linux/debugfs.h>
+ #include <linux/dsa/8021q.h>
+ #include <linux/errno.h>
+ #include <linux/etherdevice.h>
+@@ -35,8 +36,10 @@
+ #include <linux/moduleparam.h>
+ #include <linux/mutex.h>
+ #include <linux/netdevice.h>
++#include <linux/platform_device.h>
+ #include <linux/regmap.h>
+ #include <linux/rtnetlink.h>
++#include <linux/seq_file.h>
+ #include <linux/sysfs.h>
+ #include <net/dsa.h>
+ 
+@@ -487,11 +490,124 @@
+ MODULE_PARM_DESC(vlan_xlt,
+ 		 "Experimental: 1 programs ingress VLAN translation, VSI and L3 interface per tag_8021q PVID, 0 restores the tables");
+ 
++/* ---- debugfs: read only ----------------------------------------------
++ *
++ * /sys/kernel/debug/ppe/vlan_xlt: state, the maps, and the raw words of
++ * every table entry vlan_xlt may write plus a few related ones, one line
++ * per entry: absolute address (hex, no 0x) and the words as 0x%08X, the
++ * format of the devmem dump helper used on the stock firmware. Unlike
++ * that helper, all-zero entries are printed too. The MAC words of the
++ * egress L3 interfaces are masked.
++ */
++
++/* Physical base of the PPE register space, for the absolute addresses. */
++static resource_size_t ppe_vlan_phys;
++
++static void ppe_vlan_dbg_words(struct seq_file *seq, u32 addr, int words,
++			       bool mask_mac)
++{
++	struct ppe_device *ppe_dev = ppe_vlan.ppe_dev;
++	u32 val;
++	int i;
++
++	seq_printf(seq, "%08llx", (unsigned long long)(ppe_vlan_phys + addr));
++	for (i = 0; i < words; i++) {
++		if (regmap_read(ppe_dev->regmap, addr + i * 4, &val)) {
++			seq_puts(seq, " error");
++			break;
++		}
++		if (mask_mac && i == 0)
++			seq_puts(seq, " 0x--------");
++		else if (mask_mac && i == 1)
++			seq_printf(seq, " 0x%04X----", val >> 16);
++		else
++			seq_printf(seq, " 0x%08X", val);
++	}
++	seq_putc(seq, '\n');
++}
++
++static void ppe_vlan_dbg_table(struct seq_file *seq, const char *name,
++			       u32 base, u32 inc, int first, int count,
++			       int words, bool mask_mac)
++{
++	int i;
++
++	seq_printf(seq, "# %s %d..%d\n", name, first, first + count - 1);
++	for (i = first; i < first + count; i++)
++		ppe_vlan_dbg_words(seq, base + i * inc, words, mask_mac);
++}
++
++static int ppe_vlan_dbg_show(struct seq_file *seq, void *unused)
++{
++	const struct ppe_vlan_map *m;
++	int i;
++
++	mutex_lock(&ppe_vlan_lock);
++	if (!ppe_vlan.ppe_dev) {
++		mutex_unlock(&ppe_vlan_lock);
++		return -ENODEV;
++	}
++
++	seq_printf(seq, "vlan_xlt %d\n", ppe_vlan.applied);
++	if (ppe_vlan.applied) {
++		seq_printf(seq, "conduit %s ppe port %u\n", ppe_vlan.conduit, ppe_vlan.port);
++		for (i = 0; i < ppe_vlan.n_maps; i++) {
++			m = &ppe_vlan.maps[i];
++			seq_printf(seq, "map vid %u rule %u vsi %u l3_if %u %s\n",
++				   m->vid, m->rule, m->vsi, m->l3_if, m->name);
++		}
++		seq_printf(seq, "saved %d entries\n", ppe_vlan.n_saved);
++	}
++
++	ppe_vlan_dbg_table(seq, "xlt-rule", PPE_XLT_RULE_TBL_ADDR,
++			   PPE_XLT_RULE_TBL_INC, PPE_VLAN_RULE_BASE,
++			   PPE_VLAN_MAX_MAPS, PPE_XLT_RULE_TBL_WORDS, false);
++	ppe_vlan_dbg_table(seq, "xlt-action", PPE_XLT_ACTION_TBL_ADDR,
++			   PPE_XLT_ACTION_TBL_INC, PPE_VLAN_RULE_BASE,
++			   PPE_VLAN_MAX_MAPS, PPE_XLT_ACTION_TBL_WORDS, false);
++	ppe_vlan_dbg_table(seq, "eg-vsi-tag", PPE_EG_VSI_TAG_ADDR,
++			   PPE_EG_VSI_TAG_INC, 0, PPE_VLAN_VSI_BASE + PPE_VLAN_MAX_MAPS,
++			   1, false);
++	ppe_vlan_dbg_table(seq, "vsi", PPE_VSI_TBL_ADDR, PPE_VSI_TBL_INC, 0,
++			   PPE_VLAN_VSI_BASE + PPE_VLAN_MAX_MAPS, 2, false);
++	ppe_vlan_dbg_table(seq, "l3-vsi", PPE_L3_VSI_ADDR, PPE_L3_VSI_INC, 0,
++			   PPE_VLAN_VSI_BASE + PPE_VLAN_MAX_MAPS, 1, false);
++	ppe_vlan_dbg_table(seq, "in-l3-if", PPE_IN_L3_IF_TBL_ADDR,
++			   PPE_IN_L3_IF_TBL_INC, PPE_VLAN_L3_IF_BASE,
++			   PPE_VLAN_MAX_MAPS, PPE_IN_L3_IF_TBL_WORDS, false);
++	ppe_vlan_dbg_table(seq, "eg-l3-if", PPE_EG_L3_IF_TBL_ADDR,
++			   PPE_EG_L3_IF_TBL_INC, PPE_VLAN_L3_IF_BASE,
++			   PPE_VLAN_MAX_MAPS, 3, true);
++	/* Related, never written here. */
++	ppe_vlan_dbg_table(seq, "ro vlan-port-vp", PPE_VLAN_PORT_VP_TBL_ADDR,
++			   PPE_VLAN_PORT_VP_TBL_INC, 0, 3, 4, false);
++	ppe_vlan_dbg_table(seq, "ro port-eg-vlan", PPE_PORT_EG_VLAN_TBL_ADDR,
++			   PPE_PORT_EG_VLAN_TBL_INC, 0, 3, 1, false);
++	ppe_vlan_dbg_table(seq, "ro port-bridge-ctrl", PPE_PORT_BRIDGE_CTRL_ADDR,
++			   PPE_PORT_BRIDGE_CTRL_INC, 0, 3, 1, false);
++	ppe_vlan_dbg_table(seq, "ro l2-vp-port", PPE_L2_VP_PORT_TBL_ADDR,
++			   PPE_L2_VP_PORT_TBL_INC, 0, 3, 4, false);
++	mutex_unlock(&ppe_vlan_lock);
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(ppe_vlan_dbg);
++
+ void ppe_vlan_init(struct ppe_device *ppe_dev)
+ {
++	struct resource *res;
++
+ 	mutex_lock(&ppe_vlan_lock);
+ 	ppe_vlan.ppe_dev = ppe_dev;
+ 	mutex_unlock(&ppe_vlan_lock);
++
++	res = platform_get_resource(to_platform_device(ppe_dev->dev),
++				    IORESOURCE_MEM, 0);
++	ppe_vlan_phys = res ? res->start : 0;
++
++	if (ppe_dev->debugfs_root)
++		debugfs_create_file("vlan_xlt", 0444, ppe_dev->debugfs_root,
++				    NULL, &ppe_vlan_dbg_fops);
+ }
+ 
+ void ppe_vlan_exit(struct ppe_device *ppe_dev)

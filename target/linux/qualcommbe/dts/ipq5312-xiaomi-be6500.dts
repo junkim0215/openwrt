@@ -607,6 +607,10 @@
 				reg = <0>;
 				ethernet = <&ppe_port1>;
 				phy-mode = "2500base-x";
+				/* 802.1Q-based tagging, so the PPE can tell the
+				 * LAN and the WAN apart for hardware offload.
+				 */
+				dsa-tag-protocol = "vsc73xx-8021q";
 
 				fixed-link {
 					speed = <2500>;

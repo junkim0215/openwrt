@@ -30,6 +30,11 @@
 # v4: shared helpers in /usr/lib/hwoff/lib.sh (snap now includes the PPE
 # counters and eth0), the qcom_ppe vlan_xlt state and table dump, and a
 # hop-by-hop loss verdict over the same 10 s window (see lossverdict).
+#
+# v5: hardware flows (/sys/kernel/debug/ppe/offload_flows, the flow_*
+# and vlan_* parameters), the tag verdict and CPU0 softirq of the window
+# (tagverdict), and the PPE TPID / port parsing / port egress registers
+# (E3-A) that the vlan_xlt dump shows under "ro".
 
 . /usr/lib/hwoff/lib.sh
 
@@ -132,8 +137,14 @@ wan_v4() {
 	cat $dbg/ports
 	echo "== qca8386 vtu"
 	cat $dbg/vtu
-	echo "== qcom_ppe vlan_xlt $(cat /sys/module/qcom_ppe/parameters/vlan_xlt 2>/dev/null)"
+	echo "== qcom_ppe parameters"
+	for p in flow_offload vlan_xlt vlan_l3vp_unbind vlan_mymac_wan_only vlan_tag_delete flow_allow flow_max; do
+		echo "$p $(cat /sys/module/qcom_ppe/parameters/$p 2>/dev/null)"
+	done
+	echo "== qcom_ppe vlan_xlt (ro lines: E3-A registers)"
 	cat $ppe/vlan_xlt
+	echo "== hardware flows"
+	cat $ppe/offload_flows 2>/dev/null || echo "no offload_flows (flow_offload N)"
 	echo "== Couldn't decode source port (dmesg lines)"
 	dmesg | grep -c "Couldn't decode source port"
 	echo "== wan state"
@@ -156,6 +167,7 @@ wan_v4() {
 	cat $tmp.d
 	flowverdict $tmp.d
 	lossverdict $tmp.d
+	tagverdict $tmp.d
 
 	echo "== broadcast test LAN (5 DISCOVER on br-lan)"
 	snap > $tmp.a

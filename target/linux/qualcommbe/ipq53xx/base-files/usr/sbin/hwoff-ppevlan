@@ -50,7 +50,13 @@ gw_ping() {
 
 do_revert() {
 	local last
-	echo 0 > $param || { say "revert: write failed"; return 1; }
+	# Hardware flows name the tables (the kernel refuses the revert).
+	if [ "$(head -1 $ppe/offload_flows 2>/dev/null | awk '{print $2 + 0}')" != 0 ] &&
+	   [ -e $ppe/offload_flows ]; then
+		say "revert: hardware flows present, running hwoff-hwflow off first"
+		/usr/sbin/hwoff-hwflow off
+	fi
+	echo 0 > $param || { say "revert: write failed (hardware flows left? see dmesg)"; return 1; }
 	last="$(readlink $top/last 2>/dev/null)"
 	[ -n "$run" ] || run=$last
 	if [ -n "$last" ] && [ -e "$last/before.txt" ]; then
@@ -100,7 +106,10 @@ do_apply() {
 	fi
 	cat $ppe/vlan_xlt > $run/after.txt
 	grep '^map ' $run/after.txt | while read -r l; do say "apply: $l"; done
+	grep '^options ' $run/after.txt | while read -r l; do say "apply: $l"; done
 
+	# Interrupted during the health check: back to the saved tables.
+	trap 'say "apply: interrupted -> revert"; do_revert; exit 130' INT TERM
 	sleep 20
 	snap > $run/cnt-after.txt
 	delta $run/cnt-before.txt $run/cnt-after.txt > $run/delta.txt
@@ -119,9 +128,11 @@ do_apply() {
 	lossverdict $run/delta.txt | while read -r l; do say "$l"; done
 	if [ -n "$bad" ]; then
 		say "apply: health check FAILED:$bad -> automatic revert"
+		trap - INT TERM
 		do_revert
 		return 1
 	fi
+	trap - INT TERM
 	say "apply: health check ok (eth0 rx +$((rx1 - rx0)), wan IPv4 $v41, gateway ping $([ $ping1 -eq 0 ] && echo ok || echo n/a))"
 }
 

@@ -1,0 +1,183 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Experimental (be6500-hwoffload h3): turn PPE hardware flows on and off
+# with health checks. Meant to be run on the UART console.
+#
+#   hwoff-hwflow on [allow]  flow_allow (default 1 = IPv4 SNAT only), then
+#                            firewall flow_offloading_hw=1; checks after
+#                            10 s and 30 s; on failure: off.
+#   hwoff-hwflow off         stop new flows, flush the hardware flows,
+#                            flow_offloading_hw=0 and firewall restart.
+#   hwoff-hwflow watch [min] the health check every 10 s for min minutes
+#                            (default 10); on failure: off.
+#   hwoff-hwflow status      state, parameters and the hardware flows.
+#
+# Needs: qcom_ppe flow_offload=Y (boot with /etc/hwoff-arm), the
+# vsc73xx-8021q tagger (/etc/hwoff-tag) and vlan_xlt=1 (hwoff-ppevlan).
+# Each on/watch writes /root/h3/hwflow-<n>.txt.
+
+. /usr/lib/hwoff/lib.sh
+
+mod=/sys/module/qcom_ppe/parameters
+top=/root/h3
+out=
+
+say() {
+	echo "$*"
+	echo "hwoff-hwflow: $*" > /dev/kmsg
+	[ -n "$out" ] && echo "$*" >> "$out"
+}
+
+newlog() {
+	local n=1
+	mkdir -p $top
+	while [ -e $top/hwflow-$n.txt ]; do
+		n=$((n + 1))
+	done
+	out=$top/hwflow-$n.txt
+}
+
+wan_v4() {
+	ip -4 addr show dev wan 2>/dev/null | grep -c ' inet '
+}
+
+gw_ping() {
+	local gw
+	gw="$(ip route | awk '/^default via /{print $3; exit}')"
+	[ -n "$gw" ] || return 2
+	ping -c 3 -W 2 "$gw" >/dev/null 2>&1
+}
+
+flows() {
+	head -1 $ppe/offload_flows 2>/dev/null | awk '{print $2 + 0}'
+}
+
+# Each step reports and goes on; the last resort is a reboot.
+do_off() {
+	local allow
+	allow=$(cat $mod/flow_allow)
+	say "off: 1/3 stop new flows (flow_allow 0, was $allow)"
+	echo 0 > $mod/flow_allow || say "off: flow_allow write failed, going on"
+	say "off: 2/3 flush hardware flows ($(flows) now)"
+	echo 1 > $mod/flow_flush || say "off: flush write failed, going on"
+	[ "$(flows)" = 0 ] || say "off: $(flows) flows left after the flush, going on"
+	say "off: 3/3 flow_offloading_hw=0, firewall restart"
+	uci set firewall.@defaults[0].flow_offloading_hw=0
+	uci commit firewall
+	if ! /etc/init.d/firewall restart >/dev/null 2>&1; then
+		say "off: firewall restart FAILED: try 'fw4 restart', then reboot"
+		return 1
+	fi
+	nft list flowtables 2>/dev/null | grep -q 'flags offload' &&
+		say "off: flowtable still has 'flags offload': reboot"
+	echo "$allow" > $mod/flow_allow
+	say "off: done, flows $(flows), flow_allow back to $allow (no effect while hw is off)"
+}
+
+# health <label> <before snap file>: 0 = ok
+health() {
+	local tmp=/tmp/hwoff-hwflow.$$ bad= dec
+	snap > $tmp.b
+	delta "$2" $tmp.b > $tmp.d
+	dec=$(awk '$1 == "dsa.decode_fail" {print $4}' $tmp.d)
+	[ "${dec:-0}" -eq 0 ] || bad="$bad decode-fail+$dec"
+	[ "$(wan_v4)" -ge "$v40" ] || bad="$bad wan-lost-address"
+	if [ $ping0 -eq 0 ] && ! gw_ping; then
+		bad="$bad gateway-ping-lost"
+	fi
+	lossverdict $tmp.d | grep -q LOST && bad="$bad loss"
+	{
+		lossverdict $tmp.d
+		tagverdict $tmp.d
+	} | while read -r l; do say "$1: $l"; done
+	rm -f $tmp.b $tmp.d
+	if [ -n "$bad" ]; then
+		say "$1: health check FAILED:$bad"
+		return 1
+	fi
+	say "$1: health check ok, hardware flows $(flows)"
+}
+
+pre() {
+	[ "$(cat $mod/flow_offload)" = Y ] || { echo "flow_offload is not Y (boot with /etc/hwoff-arm)"; return 1; }
+	[ "$(cat /sys/class/net/eth0/dsa/tagging)" = vsc73xx-8021q ] || { echo "tagger is not vsc73xx-8021q"; return 1; }
+	[ "$(cat $mod/vlan_xlt)" = 1 ] || { echo "vlan_xlt is 0 (hwoff-ppevlan apply)"; return 1; }
+}
+
+do_on() {
+	local allow=${1:-1} tmp=/tmp/hwoff-hwflow-on.$$
+	pre || return 1
+	newlog
+	trap 'say "interrupted"; do_off; exit 130' INT TERM
+	gw_ping
+	ping0=$?
+	v40=$(wan_v4)
+	snap > $tmp.a
+	echo "$allow" > $mod/flow_allow
+	say "on: flow_allow $allow, flow_max $(cat $mod/flow_max)"
+	uci set firewall.@defaults[0].flow_offloading=1
+	uci set firewall.@defaults[0].flow_offloading_hw=1
+	uci commit firewall
+	/etc/init.d/firewall reload >/dev/null 2>&1
+	if ! nft list flowtables 2>/dev/null | grep -q 'flags offload'; then
+		say "on: fw4 kept no 'flags offload' (see logread | grep -i offload)"
+		do_off
+		trap - INT TERM
+		return 1
+	fi
+	sleep 10
+	if ! health on-10s $tmp.a; then
+		do_off
+		trap - INT TERM
+		return 1
+	fi
+	sleep 20
+	if ! health on-30s $tmp.a; then
+		do_off
+		trap - INT TERM
+		return 1
+	fi
+	cat $ppe/offload_flows >> "$out"
+	rm -f $tmp.a
+	trap - INT TERM
+}
+
+do_watch() {
+	local min=${1:-10} i=0 tmp=/tmp/hwoff-hwflow-w.$$
+	pre || return 1
+	newlog
+	trap 'say "watch interrupted, hardware flows stay on"; exit 130' INT TERM
+	gw_ping
+	ping0=$?
+	v40=$(wan_v4)
+	while [ $i -lt $((min * 6)) ]; do
+		snap > $tmp.a
+		sleep 10
+		if ! health "watch-$i" $tmp.a; then
+			do_off
+			trap - INT TERM
+			return 1
+		fi
+		i=$((i + 1))
+	done
+	rm -f $tmp.a
+	trap - INT TERM
+}
+
+do_status() {
+	echo "flow_offload $(cat $mod/flow_offload) vlan_xlt $(cat $mod/vlan_xlt) tagger $(cat /sys/class/net/eth0/dsa/tagging)"
+	echo "flow_allow $(cat $mod/flow_allow) flow_max $(cat $mod/flow_max)"
+	echo "fw flow_offloading $(uci -q get firewall.@defaults[0].flow_offloading) flow_offloading_hw $(uci -q get firewall.@defaults[0].flow_offloading_hw)"
+	nft list flowtables 2>/dev/null | grep -E 'flowtable|devices|flags'
+	echo "conntrack OFFLOAD $(grep -c '\[OFFLOAD\]' /proc/net/nf_conntrack) HW_OFFLOAD $(grep -c '\[HW_OFFLOAD\]' /proc/net/nf_conntrack)"
+	cat $ppe/offload_flows
+}
+
+case "$1" in
+on) do_on "$2" ;;
+off) newlog; do_off ;;
+watch) do_watch "$2" ;;
+status) do_status ;;
+*) echo "usage: hwoff-hwflow on [allow]|off|watch [min]|status"; exit 2 ;;
+esac

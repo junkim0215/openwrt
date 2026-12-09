@@ -1,0 +1,56 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] net: dsa: qca8386: take the unused switch ports out of the fabric
+
+The switch core has seven ports; DSA uses 0-4. Out of reset port 5
+(the second SoC uplink, not brought up on this board) is in forwarding
+state with learning on and every other port in its member mask. Give
+ports 5 and 6 an empty member mask, STP state disabled, no learning,
+and turn their MAC off in setup().
+
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/drivers/net/dsa/qca/qca8386.c
++++ b/drivers/net/dsa/qca/qca8386.c
+@@ -56,6 +56,8 @@
+ 
+ /* CPU port 0 + four user ports (1..4). qca8k has 7 (two CPU). */
+ #define QCA8386_NUM_PORTS			5
++/* The switch core itself has seven ports; 5 and 6 are not DSA ports here. */
++#define QCA8386_CORE_PORTS			7
+ #define QCA8386_CPU_PORT			0
+ 
+ /* ---- Switch-core registers (QCA8337/isisc-family) ---------------------- */
+@@ -1025,7 +1027,7 @@
+ 	struct qca8386_priv *priv = ds->priv;
+ 	struct dsa_port *dp;
+ 	u32 val;
+-	int ret;
++	int ret, i;
+ 
+ 	/* Everything below this point is a write into the switch core, and the
+ 	 * core is still held in reset at this stage: its registers read back 0
+@@ -1082,6 +1084,24 @@
+ 	dsa_switch_for_each_user_port(dp, ds)
+ 		qca8386_port_set_status(priv, dp->index, 0);
+ 
++	/* Ports 5 and 6 of the switch core are not used on this board (the
++	 * second SoC uplink, behind port 5, is not brought up). Out of reset
++	 * port 5 is in forwarding state with learning on and every other port
++	 * in its member mask. Take both out of the fabric: no members, STP
++	 * state disabled, no learning, MAC off.
++	 */
++	for (i = QCA8386_NUM_PORTS; i < QCA8386_CORE_PORTS; i++) {
++		ret = qca8386_rmw(priv, QCA8386_PORT_LOOKUP_CTRL(i),
++				  QCA8386_PORT_LOOKUP_MEMBER |
++				  QCA8386_PORT_LOOKUP_STATE_MASK |
++				  QCA8386_PORT_LOOKUP_LEARN,
++				  QCA8386_PORT_LOOKUP_STATE_DISABLED);
++		if (ret)
++			goto err_clk_disable;
++
++		qca8386_port_set_status(priv, i, 0);
++	}
++
+ 	/* Flood unknown unicast/multicast/broadcast/IGMP to the CPU port. */
+ 	ret = qca8386_write(priv, QCA8386_REG_GLOBAL_FW_CTRL1,
+ 			    FIELD_PREP(QCA8386_FW_CTRL1_IGMP_DP_MASK, dsa_cpu_ports(ds)) |

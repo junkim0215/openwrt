@@ -26,35 +26,19 @@
 # TxUnicast+TxMulti+TxBroad delta). Software flowtable packets towards
 # a LAN client are sent on lanX directly, so a port that gets fewer
 # frames out than its netdev sent drops them in the switch.
+#
+# v4: shared helpers in /usr/lib/hwoff/lib.sh (snap now includes the PPE
+# counters and eth0), the qcom_ppe vlan_xlt state and table dump, and a
+# hop-by-hop loss verdict over the same 10 s window (see lossverdict).
+
+. /usr/lib/hwoff/lib.sh
 
 n=1
 while [ -e /root/h1-log-$n.txt ]; do
 	n=$((n + 1))
 done
 out=/root/h1-log-$n.txt
-dbg=/sys/kernel/debug/qca8386
-ppe=/sys/kernel/debug/ppe
 tmp=/tmp/hwoff-h1-log.$$
-lans="lan1 lan2 lan3"
-
-grep -qs ' /sys/kernel/debug ' /proc/mounts ||
-	mount -t debugfs none /sys/kernel/debug
-
-# One "key value" line per counter used by the verdicts.
-snap() {
-	local d
-	for d in wan $lans; do
-		ethtool -S $d 2>/dev/null |
-			awk -v d=$d '$1 ~ /^(Tx|Rx)(Broad|Multi|Unicast):$/ {sub(":", "", $1); print d "." $1, $2}'
-		echo "$d.tx_packets $(cat /sys/class/net/$d/statistics/tx_packets)"
-		echo "$d.rx_packets $(cat /sys/class/net/$d/statistics/rx_packets)"
-		echo "$d.carrier $(cat /sys/class/net/$d/carrier 2>/dev/null || echo 0)"
-	done
-	ethtool -S eth0 2>/dev/null |
-		awk '$1 ~ /^s[0-9]+_p00_(Tx|Rx)(Broad|Multi|Unicast):$/ {sub(":", "", $1); sub(/^s[0-9]+_/, "", $1); print $1, $2}'
-	echo "ct.offload $(grep -c '\[OFFLOAD\]' /proc/net/nf_conntrack 2>/dev/null)"
-	echo "ct.hw_offload $(grep -c '\[HW_OFFLOAD\]' /proc/net/nf_conntrack 2>/dev/null)"
-}
 
 # flowverdict <delta file>: switch port out vs netdev in, per port
 flowverdict() {
@@ -84,10 +68,6 @@ flowverdict() {
 		}' "$1"
 }
 
-# delta <before> <after>: "key before after delta"
-delta() {
-	awk 'NR == FNR {a[$1] = $2; next} {print $1, a[$1], $2, $2 - a[$1]}' "$1" "$2"
-}
 
 # verdict <delta file> <title>
 verdict() {
@@ -152,6 +132,8 @@ wan_v4() {
 	cat $dbg/ports
 	echo "== qca8386 vtu"
 	cat $dbg/vtu
+	echo "== qcom_ppe vlan_xlt $(cat /sys/module/qcom_ppe/parameters/vlan_xlt 2>/dev/null)"
+	cat $ppe/vlan_xlt
 	echo "== Couldn't decode source port (dmesg lines)"
 	dmesg | grep -c "Couldn't decode source port"
 	echo "== wan state"
@@ -173,6 +155,7 @@ wan_v4() {
 	delta $tmp.a $tmp.b > $tmp.d
 	cat $tmp.d
 	flowverdict $tmp.d
+	lossverdict $tmp.d
 
 	echo "== broadcast test LAN (5 DISCOVER on br-lan)"
 	snap > $tmp.a

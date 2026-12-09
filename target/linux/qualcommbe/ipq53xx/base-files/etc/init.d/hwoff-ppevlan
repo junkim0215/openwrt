@@ -1,0 +1,18 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Experimental (be6500-hwoffload h2): one-shot PPE VLAN tables.
+# /etc/hwoff-ppevlan present: remove it (synced), then in the background
+# wait for the tag_8021q tagger, br-lan and wan, and run
+# "hwoff-ppevlan apply" (20 s health check, automatic revert on
+# failure). Without the flag nothing is written. A power cycle always
+# boots without the tables (qcom_ppe.vlan_xlt starts at 0).
+
+START=21
+
+boot() {
+	[ -e /etc/hwoff-ppevlan ] || return 0
+	rm -f /etc/hwoff-ppevlan
+	sync
+	( /usr/sbin/hwoff-ppevlan boot ) </dev/null >/dev/null 2>&1 &
+}

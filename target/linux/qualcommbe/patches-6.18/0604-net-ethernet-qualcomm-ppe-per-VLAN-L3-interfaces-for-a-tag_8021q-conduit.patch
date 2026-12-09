@@ -1,0 +1,159 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] net: ethernet: qualcomm: ppe: per-VLAN L3 interfaces for a tag_8021q conduit
+
+Experimental, be6500-hwoffload. Our change to the Flint 3 flow engine
+by Kamil Bienkiewicz (ppe_offload.c).
+
+Behind an EDMA conduit that runs the vsc73xx-8021q tagger the LAN and
+the WAN share one PPE port, so the per-port L3 interface cannot tell
+them apart and every LAN<->WAN flow was declined as a hairpin. With
+qcom_ppe.vlan_xlt applied each PVID has its own VSI and L3 interface:
+
+- ingress L3 interface: the one of the ingress user port's PVID
+  (declined if vlan_xlt has no map for it);
+- egress L3 interface and source MAC: the ones of the egress user
+  port's PVID (the wan and br-lan MACs differ on this board), used for
+  the eth mangle check and the nexthop's post_l3_if;
+- hairpin is declined only when ingress and egress L3 interface are
+  the same.
+
+Other EDMA ports and taggers are unchanged.
+
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_offload.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_offload.c
+@@ -197,6 +197,7 @@
+ #include "ppe_nexthop.h"
+ #include "ppe_nexthop_pool.h"
+ #include "ppe_offload.h"
++#include "ppe_vlan.h"
+ #include "ppe_pub_ip_pool.h"
+ #include "ppe_regs.h"
+ 
+@@ -727,6 +728,27 @@
+ 	return dev;
+ }
+ 
++/* Whether @dev is the EDMA conduit of a DSA switch running the
++ * vsc73xx-8021q tagger. Behind such a conduit the user ports are told
++ * apart by VLAN: qcom_ppe.vlan_xlt gives each PVID its own VSI and L3
++ * interface (ppe_vlan.c), and flows use those instead of the conduit's
++ * per-port L3 interface (be6500-hwoffload addition).
++ */
++static bool ppe_offload_conduit_8021q(const struct net_device *dev)
++{
++#if IS_ENABLED(CONFIG_NET_DSA)
++	const struct dsa_device_ops *ops;
++
++	if (!netdev_uses_dsa(dev))
++		return false;
++
++	ops = dev->dsa_ptr->tag_ops;
++	return ops && ops->proto == DSA_TAG_PROTO_VSC73XX_8021Q;
++#else
++	return false;
++#endif
++}
++
+ /* Whether the kernel's own route towards @addr leaves through @dev.
+  *
+  * The IPv6 counterpart of the IPv4 DNAT address check: the rule for the
+@@ -959,6 +981,10 @@
+ 	struct net_device *idev;
+ 	struct flow_match_meta meta;
+ 	u32 ingress_l3_if = PPE_OFFLOAD_L3_IF_NONE;
++	u32 vlan_ingress_l3_if = PPE_OFFLOAD_L3_IF_NONE;
++	bool vlan_ingress_missing = false;
++	u32 egress_l3_if;
++	u8 egress_mac[ETH_ALEN];
+ 	struct in6_addr match_src6, match_dst6;
+ 	__be32 match_src = 0, match_dst = 0;
+ 	__be32 new_src, new_dst;
+@@ -1203,10 +1229,26 @@
+ 			src_via_ingress = ppe_offload_ipv6_reached_via(dev_net(netdev), &match_src6,
+ 								       l3dev);
+ 	}
+-	if (idev)
++	if (idev) {
++		struct net_device *udev = is_vlan_dev(idev) ? vlan_dev_real_dev(idev) : idev;
++
+ 		idev = ppe_offload_ingress_edma_dev(idev);
++		/* Behind a tag_8021q conduit the ingress L3 interface is the
++		 * one of the user port's PVID (be6500-hwoffload).
++		 */
++		if (idev && ppe_offload_conduit_8021q(idev)) {
++			u32 l3;
++
++			if (ppe_vlan_l3_if_get(udev, &l3, NULL))
++				vlan_ingress_missing = true;
++			else
++				vlan_ingress_l3_if = l3;
++		}
++	}
+ 	if (idev) {
+ 		ingress_l3_if = ((struct edma_port_priv *)netdev_priv(idev))->l3_if_index;
++		if (vlan_ingress_l3_if != PPE_OFFLOAD_L3_IF_NONE)
++			ingress_l3_if = vlan_ingress_l3_if;
+ 		/* Frames from a DSA conduit come from the switch: the LAN. */
+ 		ingress_dsa = netdev_uses_dsa(idev);
+ 	}
+@@ -1216,6 +1258,10 @@
+ 		return ppe_offload_decline("ingress ifindex %d has no vlan %u upper",
+ 					    meta.key->ingress_ifindex, ingress_vlan_vid);
+ 
++	if (vlan_ingress_missing)
++		return ppe_offload_decline("ingress ifindex %d behind a tag_8021q conduit has no vlan_xlt L3 interface",
++					    meta.key->ingress_ifindex);
++
+ 	/* See edma_port_parser_alias_active(): the parser would not see
+ 	 * the tag, so the entry would never hit.
+ 	 */
+@@ -1451,12 +1497,22 @@
+ 	 * Behind a DSA user port that is the conduit's MAC, which its
+ 	 * user ports and (by default) their bridge inherit.
+ 	 */
+-	if (!ether_addr_equal(eth.bytes + ETH_ALEN, egress.dev->dev_addr))
+-		return ppe_offload_decline("eth mangle src %pM != egress %s mac %pM",
+-					    eth.bytes + ETH_ALEN, netdev_name(egress.dev),
+-					    egress.dev->dev_addr);
+-
+ 	port_priv = netdev_priv(egress.dev);
++	egress_l3_if = port_priv->l3_if_index;
++	ether_addr_copy(egress_mac, egress.dev->dev_addr);
++
++	/* Behind a tag_8021q conduit the egress L3 interface, and with it
++	 * the source MAC, is the one of the user port's PVID: the wan and
++	 * br-lan can have different MACs (be6500-hwoffload).
++	 */
++	if (egress.dsa && ppe_offload_conduit_8021q(egress.dev) &&
++	    ppe_vlan_l3_if_get(odev, &egress_l3_if, egress_mac))
++		return ppe_offload_decline("odev=%s behind a tag_8021q conduit has no vlan_xlt L3 interface",
++					    netdev_name(odev));
++
++	if (!ether_addr_equal(eth.bytes + ETH_ALEN, egress_mac))
++		return ppe_offload_decline("eth mangle src %pM != egress %s mac %pM",
++					    eth.bytes + ETH_ALEN, netdev_name(odev), egress_mac);
+ 
+ 	/* The flow key only knows the ingress port's L3 interface, not the
+ 	 * VLAN a frame came in on, so a flow leaving the port it entered
+@@ -1464,8 +1520,8 @@
+ 	 * the conduit) would also match frames from the other VLAN of that
+ 	 * port.
+ 	 */
+-	if (ingress_l3_if == port_priv->l3_if_index)
+-		return ppe_offload_decline("odev=%s hairpin to its own ingress port",
++	if (ingress_l3_if == egress_l3_if)
++		return ppe_offload_decline("odev=%s hairpin to its own ingress L3 interface",
+ 					    netdev_name(odev));
+ 
+ 	mutex_lock(&priv->lock);
+@@ -1523,7 +1579,7 @@
+ 	 * hardware-test-time verification.
+ 	 */
+ 	nexthop.port = port_priv->ppe_port->port_id;
+-	nexthop.post_l3_if = port_priv->l3_if_index;
++	nexthop.post_l3_if = egress_l3_if;
+ 	memcpy(nexthop.dmac, eth.bytes, ETH_ALEN);
+ 	if (snat)
+ 		nexthop.pub_addr_index = pub_ip_index;

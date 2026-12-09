@@ -1,0 +1,76 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] net: dsa: qca8386: make room for the 802.1Q tag in MAX_FRAME_SIZE
+
+With tag_8021q every frame on the CPU port carries a 4-byte 802.1Q
+tag, so a full-size frame there is 1522 bytes, while MAX_FRAME_SIZE
+(0x078) is 1518 out of reset. Whether the switch allows the extra four
+bytes for tagged frames is not known, so raise the limit by VLAN_HLEN
+while tag_8021q is in use and restore it on switch back. The QCA tagger
+value is unchanged.
+
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/drivers/net/dsa/qca/qca8386.c
++++ b/drivers/net/dsa/qca/qca8386.c
+@@ -45,6 +45,7 @@
+ #include <linux/delay.h>
+ #include <linux/if_bridge.h>
+ #include <linux/dsa/8021q.h>
++#include <linux/if_vlan.h>
+ #include <linux/debugfs.h>
+ #include <linux/seq_file.h>
+ 
+@@ -93,6 +94,9 @@
+ #define   QCA8386_PORT_HDR_CTRL_NONE		0
+ #define   QCA8386_PORT_HDR_CTRL_ALL		2
+ 
++#define QCA8386_REG_MAX_FRAME_SIZE		0x078
++#define   QCA8386_MAX_FRAME_SIZE_MTU		GENMASK(13, 0)
++
+ #define QCA8386_REG_GLOBAL_FW_CTRL0		0x620
+ #define   QCA8386_GLOBAL_FW_CTRL0_CPU_PORT_EN	BIT(10)
+ 
+@@ -276,6 +280,8 @@
+ 	enum dsa_tag_protocol tag_proto;
+ 	/* GLOBAL_FW_CTRL1 as set up for the QCA tagger, restored on switch back */
+ 	u32 fw_ctrl1_qca;
++	/* MAX_FRAME_SIZE as set up for the QCA tagger, restored on switch back */
++	u32 max_frame_qca;
+ 	struct dentry *dbg_dir;
+ 	u8 switch_id;
+ 	u8 switch_revision;
+@@ -998,8 +1004,24 @@
+ 	if (ret)
+ 		goto err_hdr;
+ 
++	/* Every frame on the CPU port now carries a 4-byte 802.1Q tag, so a
++	 * full-size frame is 1522 bytes there. Whether the switch adds room
++	 * for a tag to MAX_FRAME_SIZE (0x5ee = 1518 out of reset) is not
++	 * known; raise the limit by VLAN_HLEN. It only ever grows.
++	 */
++	ret = qca8386_read(priv, QCA8386_REG_MAX_FRAME_SIZE, &priv->max_frame_qca);
++	if (ret)
++		goto err_flood;
++
++	ret = qca8386_rmw(priv, QCA8386_REG_MAX_FRAME_SIZE, QCA8386_MAX_FRAME_SIZE_MTU,
++			  FIELD_GET(QCA8386_MAX_FRAME_SIZE_MTU, priv->max_frame_qca) + VLAN_HLEN);
++	if (ret)
++		goto err_flood;
++
+ 	return 0;
+ 
++err_flood:
++	qca8386_write(priv, QCA8386_REG_GLOBAL_FW_CTRL1, priv->fw_ctrl1_qca);
+ err_hdr:
+ 	qca8386_cpu_hdr_set(priv, QCA8386_PORT_HDR_CTRL_ALL);
+ err_lookup:
+@@ -1015,7 +1037,8 @@
+ 	struct dsa_port *dp;
+ 	int ret;
+ 
+-	ret = qca8386_write(priv, QCA8386_REG_GLOBAL_FW_CTRL1, priv->fw_ctrl1_qca);
++	ret = qca8386_write(priv, QCA8386_REG_MAX_FRAME_SIZE, priv->max_frame_qca);
++	ret |= qca8386_write(priv, QCA8386_REG_GLOBAL_FW_CTRL1, priv->fw_ctrl1_qca);
+ 	ret |= qca8386_cpu_hdr_set(priv, QCA8386_PORT_HDR_CTRL_ALL);
+ 	ret |= qca8386_lookup_vlan_mode_set(priv, QCA8386_PORT_LOOKUP_VLAN_MODE_NONE);
+ 

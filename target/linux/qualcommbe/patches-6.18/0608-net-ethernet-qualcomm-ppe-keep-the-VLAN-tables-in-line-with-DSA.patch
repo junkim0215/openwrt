@@ -1,0 +1,770 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] net: ethernet: qualcomm: ppe: keep the VLAN tables in line with DSA
+
+be6500-hwoffload, release candidate. The VLAN translation, VSI and L3
+interface tables for a tag_8021q conduit follow the DSA configuration
+by themselves instead of being written on request:
+
+- a netdevice notifier (register, unregister, up, change of upper
+  device, MAC change of a DSA user port, a bridge or an EDMA port)
+  schedules a reconcile one second later, so a burst of events such as
+  a network restart is handled once;
+- the reconcile computes the PVIDs (bridge VID of bridged user ports,
+  standalone VID of the others) with their names and MACs; if they
+  differ from what is in place, new hardware flows are refused, the
+  existing ones are flushed, the saved words are put back and the new
+  set is written;
+- a configuration the tables cannot express (VLAN-aware bridge, more
+  PVIDs than entries, no tag_8021q conduit) leaves them out: the flow
+  engine then declines the flows and traffic stays on the software
+  path. The reason is shown in debugfs;
+- qcom_ppe.vlan_xlt becomes a read-only state.
+
+The bring-up options are fixed to the tested choices: the conduit port
+is unbound from L3_VP_PORT while the tables are in place, MY_MAC bits
+on every PVID L3 interface, the C-tag kept on ingress.
+
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_regs.h
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_regs.h
+@@ -234,8 +234,6 @@
+ #define PPE_XLT_ACTION_TBL_INC			0x10
+ #define PPE_XLT_ACTION_TBL_WORDS		3
+ #define PPE_XLT_ACTION_W0_CVID_CMD		GENMASK(16, 15)
+-/* VID commands: 0 keep, 1 add or replace, 2 delete. */
+-#define PPE_XLT_VID_CMD_DELETE			2
+ #define PPE_XLT_ACTION_W1_VSI_CMD		BIT(11)
+ #define PPE_XLT_ACTION_W1_VSI			GENMASK(17, 12)
+ 
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_vlan.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_vlan.c
+@@ -5,12 +5,14 @@
+  * Field layouts follow the IPQ PPE register descriptions; see the
+  * comments next to the definitions in ppe_regs.h.
+  *
+- * Experimental (be6500-hwoffload): the qcom_ppe.vlan_xlt parameter
+- * gives every PVID that a tag_8021q DSA switch puts on frames towards
+- * its EDMA conduit an ingress translation rule, a VSI and an L3
+- * interface, so that later stages can tell the source port apart by
+- * L3 interface. Nothing here runs unless 1 is written to the parameter
+- * at runtime; 0 puts back the words that were in the tables before.
++ * be6500-hwoffload: every PVID that a tag_8021q DSA switch puts on
++ * frames towards its EDMA conduit gets an ingress translation rule, a
++ * VSI and an L3 interface, so that the flow engine can tell the LAN and
++ * the WAN apart although they share one PPE port. The tables follow the
++ * DSA configuration by themselves (netdevice notifier, see
++ * ppe_vlan_reconcile()); qcom_ppe.vlan_xlt only reports whether they
++ * are in place. Every word written is saved first and put back when the
++ * configuration changes or goes away.
+  *
+  * Per PVID (rule n, VSI 1 + n, L3 interface 32 + n):
+  * - rule: PPE port of the conduit, S untagged, C tagged with the PVID;
+@@ -25,16 +27,13 @@
+  * - with flow_offload=1: ingress L3 interface with routing on and a
+  *   MY_MAC entry (slot 4 + n) for that MAC; with flow_offload=0 the
+  *   ingress L3 interface stays inert (routing off, no MY_MAC).
++ * - while the tables are in place the conduit port is taken out of
++ *   L3_VP_PORT, so the L3 interface comes from the VSI.
+  *
+- * Choices that rest on assumptions can be changed between applies
+- * (only while vlan_xlt is 0), see the vlan_* parameters below:
+- * - vlan_l3vp_unbind (default 1): take the conduit port out of
+- *   L3_VP_PORT while applied, so the L3 interface comes from the VSI;
+- * - vlan_mymac_wan_only (default 0): MY_MAC bit on the L3 interfaces of
+- *   standalone ports only, as the stock firmware does;
+- * - vlan_tag_delete (default 0): the stock pair instead of keeping the
+- *   tag: the ingress rule deletes the C-tag and port 0 egress leaves
+- *   C and S tags untouched, so frames to the CPU keep theirs.
++ * Configurations this cannot express leave the tables out and the flow
++ * engine declines the flows (software path): a VLAN-aware bridge on a
++ * user port, more distinct PVIDs than PPE_VLAN_MAX_MAPS, a conduit with
++ * another tagger.
+  */
+ 
+ #include <linux/bitfield.h>
+@@ -43,16 +42,18 @@
+ #include <linux/dsa/8021q.h>
+ #include <linux/errno.h>
+ #include <linux/etherdevice.h>
++#include <linux/if_bridge.h>
+ #include <linux/if_vlan.h>
+-#include <linux/kstrtox.h>
+ #include <linux/moduleparam.h>
+ #include <linux/mutex.h>
+ #include <linux/netdevice.h>
++#include <linux/notifier.h>
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
+ #include <linux/rtnetlink.h>
+ #include <linux/seq_file.h>
+ #include <linux/sysfs.h>
++#include <linux/workqueue.h>
+ #include <net/dsa.h>
+ 
+ #include "edma.h"
+@@ -102,13 +103,11 @@
+  * ppe_vlan_xlt_action_set() - Write the action of an ingress translation rule.
+  * @ppe_dev: PPE device.
+  * @index: Rule index.
+- * @vsi: VSI to assign.
+- * @del_ctag: delete the C-tag; otherwise the tags are left as they are.
++ * @vsi: VSI to assign. The tags are left as they are.
+  *
+  * Return: 0 on success, negative error code otherwise.
+  */
+-int ppe_vlan_xlt_action_set(struct ppe_device *ppe_dev, u32 index, u32 vsi,
+-			    bool del_ctag)
++int ppe_vlan_xlt_action_set(struct ppe_device *ppe_dev, u32 index, u32 vsi)
+ {
+ 	u32 val[PPE_XLT_ACTION_TBL_WORDS] = {};
+ 
+@@ -116,8 +115,6 @@
+ 	    vsi > FIELD_MAX(PPE_XLT_ACTION_W1_VSI))
+ 		return -EINVAL;
+ 
+-	if (del_ctag)
+-		val[0] = FIELD_PREP(PPE_XLT_ACTION_W0_CVID_CMD, PPE_XLT_VID_CMD_DELETE);
+ 	val[1] = PPE_XLT_ACTION_W1_VSI_CMD;
+ 	val[1] |= FIELD_PREP(PPE_XLT_ACTION_W1_VSI, vsi);
+ 
+@@ -200,19 +197,23 @@
+ 			    PPE_L3_VSI_ADDR + vsi * PPE_L3_VSI_INC, val);
+ }
+ 
+-/* ---- vlan_xlt: apply / restore for a tag_8021q conduit ---------------- */
++/* ---- tables for a tag_8021q conduit ------------------------------------ */
+ 
+ #define PPE_VLAN_MAX_MAPS	4
+ #define PPE_VLAN_RULE_BASE	0
+ #define PPE_VLAN_VSI_BASE	1
+ #define PPE_VLAN_L3_IF_BASE	32
+ #define PPE_VLAN_MY_MAC_BASE	4
+-/* Per map: VSI, EG_VSI_TAG, L3_VSI, IN_L3_IF, EG_L3_IF, MY_MAC, action,
+- * rule; plus L3_VP_PORT and port 0 egress once.
++/* Per map: VSI, EG_VSI_TAG, L3_VSI, MY_MAC, IN_L3_IF, EG_L3_IF, action,
++ * rule; plus L3_VP_PORT once.
+  */
+ #define PPE_VLAN_SAVED_PER_MAP	8
+-#define PPE_VLAN_SAVED_GLOBAL	2
++#define PPE_VLAN_SAVED_GLOBAL	1
+ #define PPE_VLAN_MAX_WORDS	4
++/* Let a burst of netdevice events (bridge setup, network restart)
++ * settle before the tables are looked at.
++ */
++#define PPE_VLAN_SETTLE_MS	1000
+ 
+ struct ppe_vlan_map {
+ 	u16 vid;
+@@ -220,8 +221,6 @@
+ 	u8 vsi;
+ 	u8 l3_if;
+ 	u8 my_mac;
+-	/* PVID of a standalone port (a WAN); false for a bridge VID. */
+-	bool standalone;
+ 	u8 mac[ETH_ALEN];
+ 	char name[IFNAMSIZ];
+ };
+@@ -235,6 +234,7 @@
+ static struct {
+ 	struct ppe_device *ppe_dev;
+ 	bool applied;
++	bool route;
+ 	char conduit[IFNAMSIZ];
+ 	u32 port;
+ 	int n_maps;
+@@ -242,50 +242,20 @@
+ 	int n_saved;
+ 	struct ppe_vlan_saved saved[PPE_VLAN_MAX_MAPS * PPE_VLAN_SAVED_PER_MAP +
+ 				   PPE_VLAN_SAVED_GLOBAL];
+-	/* Options in effect for the current apply. */
+-	bool l3vp_unbind;
+-	bool mymac_wan_only;
+-	bool tag_delete;
+-	bool route;
++	/* Why the tables are not in place, for debugfs. */
++	const char *reason;
++	unsigned int changes;
++	struct notifier_block nb;
++	struct delayed_work work;
+ } ppe_vlan;
+ 
+-/* Serialises apply/revert/debugfs; ppe_vlan_map_lock additionally
+- * covers @applied and the maps for ppe_vlan_l3_if_get(), which the flow
+- * engine calls under RCU.
++/* Serialises reconcile and debugfs (taken after rtnl); ppe_vlan_map_lock
++ * additionally covers @applied and the maps for ppe_vlan_l3_if_get(),
++ * which the flow engine calls under RCU.
+  */
+ static DEFINE_MUTEX(ppe_vlan_lock);
+ static DEFINE_SPINLOCK(ppe_vlan_map_lock);
+ 
+-static bool ppe_vlan_opt_l3vp_unbind = true;
+-static bool ppe_vlan_opt_mymac_wan_only;
+-static bool ppe_vlan_opt_tag_delete;
+-
+-static int ppe_vlan_opt_set(const char *val, const struct kernel_param *kp)
+-{
+-	int ret;
+-
+-	mutex_lock(&ppe_vlan_lock);
+-	ret = ppe_vlan.applied ? -EBUSY : param_set_bool(val, kp);
+-	mutex_unlock(&ppe_vlan_lock);
+-
+-	return ret;
+-}
+-
+-static const struct kernel_param_ops ppe_vlan_opt_ops = {
+-	.set = ppe_vlan_opt_set,
+-	.get = param_get_bool,
+-};
+-
+-module_param_cb(vlan_l3vp_unbind, &ppe_vlan_opt_ops, &ppe_vlan_opt_l3vp_unbind, 0644);
+-MODULE_PARM_DESC(vlan_l3vp_unbind,
+-		 "Experimental: unbind the conduit port's L3_VP_PORT while vlan_xlt is applied (default 1; change only while vlan_xlt=0)");
+-module_param_cb(vlan_mymac_wan_only, &ppe_vlan_opt_ops, &ppe_vlan_opt_mymac_wan_only, 0644);
+-MODULE_PARM_DESC(vlan_mymac_wan_only,
+-		 "Experimental: MY_MAC bit only on standalone-port L3 interfaces (default 0)");
+-module_param_cb(vlan_tag_delete, &ppe_vlan_opt_ops, &ppe_vlan_opt_tag_delete, 0644);
+-MODULE_PARM_DESC(vlan_tag_delete,
+-		 "Experimental: delete the C-tag on ingress and leave port 0 egress tags untouched (default 0)");
+-
+ static int ppe_vlan_save(u32 addr, u32 words)
+ {
+ 	struct ppe_vlan_saved *s;
+@@ -342,10 +312,12 @@
+ }
+ 
+ /* One map per distinct PVID: the bridge VID of a bridged user port, the
+- * standalone VID of the others. VLAN-aware bridges are refused by the
+- * switch driver under tag_8021q.
++ * standalone VID of the others, with the MAC of the bridge or the port.
++ *
++ * Return: the number of maps, or a negative error with *reason set.
+  */
+-static int ppe_vlan_collect(struct net_device *conduit)
++static int ppe_vlan_collect(struct net_device *conduit, struct ppe_vlan_map *maps,
++			    const char **reason)
+ {
+ 	struct dsa_port *cpu_dp = conduit->dsa_ptr, *dp;
+ 	struct net_device *br;
+@@ -359,6 +331,10 @@
+ 			continue;
+ 
+ 		br = dsa_port_bridge_dev_get(dp);
++		if (br && br_vlan_enabled(br)) {
++			*reason = "a user port is in a VLAN-aware bridge";
++			return -EOPNOTSUPP;
++		}
+ 		if (br) {
+ 			vid = dsa_tag_8021q_bridge_vid(dsa_port_bridge_num_get(dp));
+ 			name = br->name;
+@@ -370,32 +346,29 @@
+ 		}
+ 
+ 		for (i = 0; i < n; i++)
+-			if (ppe_vlan.maps[i].vid == vid)
++			if (maps[i].vid == vid)
+ 				break;
+ 		if (i < n)
+ 			continue;
+ 
+-		if (n == PPE_VLAN_MAX_MAPS)
++		if (n == PPE_VLAN_MAX_MAPS) {
++			*reason = "more PVIDs than VLAN table entries";
+ 			return -ENOSPC;
++		}
+ 
+-		ppe_vlan.maps[n].vid = vid;
+-		ppe_vlan.maps[n].rule = PPE_VLAN_RULE_BASE + n;
+-		ppe_vlan.maps[n].vsi = PPE_VLAN_VSI_BASE + n;
+-		ppe_vlan.maps[n].l3_if = PPE_VLAN_L3_IF_BASE + n;
+-		ppe_vlan.maps[n].my_mac = PPE_VLAN_MY_MAC_BASE + n;
+-		ppe_vlan.maps[n].standalone = !br;
+-		ether_addr_copy(ppe_vlan.maps[n].mac, mac);
+-		strscpy(ppe_vlan.maps[n].name, name, IFNAMSIZ);
++		maps[n].vid = vid;
++		maps[n].rule = PPE_VLAN_RULE_BASE + n;
++		maps[n].vsi = PPE_VLAN_VSI_BASE + n;
++		maps[n].l3_if = PPE_VLAN_L3_IF_BASE + n;
++		maps[n].my_mac = PPE_VLAN_MY_MAC_BASE + n;
++		ether_addr_copy(maps[n].mac, mac);
++		strscpy(maps[n].name, name, IFNAMSIZ);
+ 		n++;
+ 	}
+ 
+-	ppe_vlan.n_maps = n;
+-	return n ? 0 : -ENOENT;
+-}
+-
+-static bool ppe_vlan_map_has_my_mac(const struct ppe_vlan_map *m)
+-{
+-	return ppe_vlan.route && (!ppe_vlan.mymac_wan_only || m->standalone);
++	if (!n)
++		*reason = "no user port";
++	return n ? n : -ENOENT;
+ }
+ 
+ static int ppe_vlan_write_map(const struct ppe_vlan_map *m)
+@@ -420,7 +393,7 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	if (ppe_vlan_map_has_my_mac(m)) {
++	if (ppe_vlan.route) {
+ 		ret = ppe_my_mac_entry_set(ppe_dev, m->my_mac, m->mac, true);
+ 		if (ret)
+ 			return ret;
+@@ -435,7 +408,7 @@
+ 	in.ttl_exceed_de_acce = true;
+ 	in.ipv4_uc_route_en = ppe_vlan.route;
+ 	in.ipv6_uc_route_en = ppe_vlan.route;
+-	in.mac_bitmap = ppe_vlan_map_has_my_mac(m) ? BIT(m->my_mac) : 0;
++	in.mac_bitmap = ppe_vlan.route ? BIT(m->my_mac) : 0;
+ 	ret = ppe_l3_if_in_entry_set(ppe_dev, m->l3_if, &in);
+ 	if (ret)
+ 		return ret;
+@@ -445,70 +418,54 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = ppe_vlan_xlt_action_set(ppe_dev, m->rule, m->vsi, ppe_vlan.tag_delete);
++	ret = ppe_vlan_xlt_action_set(ppe_dev, m->rule, m->vsi);
+ 	if (ret)
+ 		return ret;
+ 
+ 	return ppe_vlan_xlt_rule_set(ppe_dev, m->rule, ppe_vlan.port, m->vid, true);
+ }
+ 
+-/* Port 0 egress for vlan_tag_delete: C and S tags untouched (frames to
+- * the CPU keep the tag they came with) and no per-VSI tag mode.
++/* Take the tables out: no new flow may use them (applied cleared under
++ * the map lock first), the hardware flows that name them go, then the
++ * saved words come back.
+  */
+-static int ppe_vlan_port0_untouched(void)
++static void ppe_vlan_remove(void)
+ {
+-	u32 mask = PPE_PORT_EG_VLAN_TBL_CTAG_MODE | PPE_PORT_EG_VLAN_TBL_STAG_MODE |
+-		   PPE_PORT_EG_VLAN_TBL_VSI_TAG_MODE_EN;
+-	u32 val = FIELD_PREP(PPE_PORT_EG_VLAN_TBL_CTAG_MODE, 3) |
+-		  FIELD_PREP(PPE_PORT_EG_VLAN_TBL_STAG_MODE, 3);
++	unsigned int flushed;
++	int ret;
++
++	if (!ppe_vlan.applied)
++		return;
++
++	spin_lock_bh(&ppe_vlan_map_lock);
++	ppe_vlan.applied = false;
++	spin_unlock_bh(&ppe_vlan_map_lock);
+ 
+-	return regmap_update_bits(ppe_vlan.ppe_dev->regmap, PPE_PORT_EG_VLAN_TBL_ADDR,
+-				  mask, val);
++	flushed = ppe_offload_flush_all(ppe_vlan.ppe_dev);
++	ret = ppe_vlan_restore();
++	ppe_vlan.n_maps = 0;
++	pr_info("qcom_ppe: vlan_xlt: tables removed (%u hardware flows flushed)%s\n",
++		flushed, ret ? ", restore errors" : "");
+ }
+ 
+-static int ppe_vlan_apply(void)
++static int ppe_vlan_install(struct net_device *conduit, const struct ppe_vlan_map *maps,
++			    int n)
+ {
+-	struct edma_port_priv *port_priv;
+-	struct net_device *conduit;
++	struct edma_port_priv *port_priv = netdev_priv(conduit);
+ 	const struct ppe_vlan_map *m;
+ 	int i, ret;
+ 
+-	if (ppe_vlan.applied)
+-		return 0;
+-
+-	conduit = ppe_vlan_find_conduit();
+-	if (!conduit) {
+-		pr_warn("qcom_ppe: vlan_xlt: no EDMA conduit with the vsc73xx-8021q tagger\n");
+-		return -ENODEV;
+-	}
+-
+-	port_priv = netdev_priv(conduit);
+ 	ppe_vlan.port = port_priv->ppe_port->port_id;
+-	strscpy(ppe_vlan.conduit, conduit->name, IFNAMSIZ);
+-
+-	ret = ppe_vlan_collect(conduit);
+-	if (ret)
+-		return ret;
+-
+-	ppe_vlan.l3vp_unbind = READ_ONCE(ppe_vlan_opt_l3vp_unbind);
+-	ppe_vlan.mymac_wan_only = READ_ONCE(ppe_vlan_opt_mymac_wan_only);
+-	ppe_vlan.tag_delete = READ_ONCE(ppe_vlan_opt_tag_delete);
+ 	ppe_vlan.route = ppe_flow_offload;
++	strscpy(ppe_vlan.conduit, conduit->name, IFNAMSIZ);
++	memcpy(ppe_vlan.maps, maps, n * sizeof(*maps));
++	ppe_vlan.n_maps = n;
+ 
+ 	/* Save everything first, in the order it is written below. */
+ 	ppe_vlan.n_saved = 0;
+-	ret = 0;
+-	if (ppe_vlan.l3vp_unbind)
+-		ret = ppe_vlan_save(PPE_L3_VP_PORT_TBL_ADDR +
+-				    ppe_vlan.port * PPE_L3_VP_PORT_TBL_INC,
+-				    PPE_L3_VP_PORT_TBL_WORDS);
+-	if (!ret && ppe_vlan.tag_delete)
+-		ret = ppe_vlan_save(PPE_PORT_EG_VLAN_TBL_ADDR, 1);
+-	if (ret) {
+-		ppe_vlan.n_saved = 0;
+-		return ret;
+-	}
+-	for (i = 0; i < ppe_vlan.n_maps; i++) {
++	ret = ppe_vlan_save(PPE_L3_VP_PORT_TBL_ADDR + ppe_vlan.port * PPE_L3_VP_PORT_TBL_INC,
++			    PPE_L3_VP_PORT_TBL_WORDS);
++	for (i = 0; !ret && i < n; i++) {
+ 		m = &ppe_vlan.maps[i];
+ 		ret = ppe_vlan_save(PPE_VSI_TBL_ADDR + m->vsi * PPE_VSI_TBL_INC, 2);
+ 		ret = ret ?: ppe_vlan_save(PPE_EG_VSI_TAG_ADDR + m->vsi * PPE_EG_VSI_TAG_INC, 1);
+@@ -521,80 +478,154 @@
+ 					   PPE_XLT_ACTION_TBL_WORDS);
+ 		ret = ret ?: ppe_vlan_save(PPE_XLT_RULE_TBL_ADDR + m->rule * PPE_XLT_RULE_TBL_INC,
+ 					   PPE_XLT_RULE_TBL_WORDS);
+-		if (ret) {
+-			ppe_vlan.n_saved = 0;
+-			return ret;
+-		}
++	}
++	if (ret) {
++		ppe_vlan.n_saved = 0;
++		ppe_vlan.n_maps = 0;
++		return ret;
+ 	}
+ 
+-	ret = 0;
+-	if (ppe_vlan.l3vp_unbind)
+-		ret = ppe_l3_if_port_bind(ppe_vlan.ppe_dev, ppe_vlan.port, 0, false);
+-	if (!ret && ppe_vlan.tag_delete)
+-		ret = ppe_vlan_port0_untouched();
+-	for (i = 0; !ret && i < ppe_vlan.n_maps; i++)
++	ret = ppe_l3_if_port_bind(ppe_vlan.ppe_dev, ppe_vlan.port, 0, false);
++	for (i = 0; !ret && i < n; i++)
+ 		ret = ppe_vlan_write_map(&ppe_vlan.maps[i]);
+ 	if (ret) {
+ 		ppe_vlan_restore();
++		ppe_vlan.n_maps = 0;
+ 		return ret;
+ 	}
+ 
+ 	spin_lock_bh(&ppe_vlan_map_lock);
+ 	ppe_vlan.applied = true;
+ 	spin_unlock_bh(&ppe_vlan_map_lock);
+-	pr_info("qcom_ppe: vlan_xlt: options l3vp_unbind=%d mymac_wan_only=%d tag_delete=%d route=%d\n",
+-		ppe_vlan.l3vp_unbind, ppe_vlan.mymac_wan_only, ppe_vlan.tag_delete,
+-		ppe_vlan.route);
+-	for (i = 0; i < ppe_vlan.n_maps; i++) {
++
++	for (i = 0; i < n; i++) {
+ 		m = &ppe_vlan.maps[i];
+-		pr_info("qcom_ppe: vlan_xlt: %s port %u VID %u (%s) -> VSI %u, L3_IF %u, rule %u\n",
+-			ppe_vlan.conduit, ppe_vlan.port, m->vid, m->name, m->vsi,
+-			m->l3_if, m->rule);
++		pr_info("qcom_ppe: vlan_xlt: %s port %u VID %u (%s) -> VSI %u, L3_IF %u, rule %u%s\n",
++			ppe_vlan.conduit, ppe_vlan.port, m->vid, m->name, m->vsi, m->l3_if,
++			m->rule, ppe_vlan.route ? "" : ", routing off");
+ 	}
+ 
+ 	return 0;
+ }
++
++/* Bring the tables in line with the DSA configuration. Called with rtnl
++ * and ppe_vlan_lock held, from the settle work and at exit.
++ */
++static void ppe_vlan_reconcile(void)
++{
++	struct ppe_vlan_map want[PPE_VLAN_MAX_MAPS] = {};
++	struct net_device *conduit;
++	const char *reason = NULL;
++	int n, ret;
++
++	conduit = ppe_vlan_find_conduit();
++	if (!conduit) {
++		reason = "no EDMA conduit with the vsc73xx-8021q tagger";
++		n = 0;
++	} else {
++		n = ppe_vlan_collect(conduit, want, &reason);
++		if (n < 0)
++			n = 0;
++	}
++
++	/* Nothing changed: same conduit, PVIDs, names and MACs. */
++	if (ppe_vlan.applied && n == ppe_vlan.n_maps && conduit &&
++	    !strcmp(conduit->name, ppe_vlan.conduit) &&
++	    !memcmp(want, ppe_vlan.maps, n * sizeof(*want)))
++		return;
++	if (!ppe_vlan.applied && !n) {
++		ppe_vlan.reason = reason;
++		return;
++	}
++
++	ppe_vlan_remove();
++	ppe_vlan.changes++;
++
++	if (!n) {
++		ppe_vlan.reason = reason;
++		pr_info("qcom_ppe: vlan_xlt: tables not in place: %s\n", reason);
++		return;
++	}
++
++	ret = ppe_vlan_install(conduit, want, n);
++	if (ret) {
++		ppe_vlan.reason = "programming the tables failed";
++		pr_warn("qcom_ppe: vlan_xlt: programming the tables failed: %d\n", ret);
++		return;
++	}
++	ppe_vlan.reason = NULL;
++}
++
++static bool ppe_vlan_dev_relevant(struct net_device *dev)
++{
++	return netif_is_bridge_master(dev) || edma_port_is_edma_netdev(dev) ||
++	       !IS_ERR(dsa_port_from_netdev(dev));
++}
+ #else
+-static int ppe_vlan_apply(void)
++static void ppe_vlan_reconcile(void)
+ {
+-	return -EOPNOTSUPP;
++	ppe_vlan.reason = "no DSA";
+ }
+-#endif
+ 
+-static int ppe_vlan_revert(void)
++static void ppe_vlan_remove(void)
+ {
+-	int ret;
++}
+ 
+-	if (!ppe_vlan.applied)
+-		return 0;
++static bool ppe_vlan_dev_relevant(struct net_device *dev)
++{
++	return false;
++}
++#endif
+ 
+-	/* Flow entries name the L3 interfaces and VSIs set up here. */
+-	if (ppe_offload_hw_flows(ppe_vlan.ppe_dev)) {
+-		pr_warn("qcom_ppe: vlan_xlt: %u hardware flows still use the tables, flush them first\n",
+-			ppe_offload_hw_flows(ppe_vlan.ppe_dev));
+-		return -EBUSY;
+-	}
++static void ppe_vlan_work_fn(struct work_struct *work)
++{
++	rtnl_lock();
++	mutex_lock(&ppe_vlan_lock);
++	if (ppe_vlan.ppe_dev)
++		ppe_vlan_reconcile();
++	mutex_unlock(&ppe_vlan_lock);
++	rtnl_unlock();
++}
+ 
+-	spin_lock_bh(&ppe_vlan_map_lock);
+-	ppe_vlan.applied = false;
+-	spin_unlock_bh(&ppe_vlan_map_lock);
++/* Events after which the PVIDs, the names or the MACs may differ:
++ * a port joining or leaving a bridge (CHANGEUPPER, also on a network
++ * restart and bridge deletion), a device appearing, going away or coming
++ * up (DSA user ports and the bridge at boot), and a MAC change. Link
++ * state and MTU do not change any table, see the debugfs note.
++ */
++static int ppe_vlan_netdev_event(struct notifier_block *nb, unsigned long event,
++				 void *ptr)
++{
++	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
++
++	switch (event) {
++	case NETDEV_REGISTER:
++	case NETDEV_UNREGISTER:
++	case NETDEV_UP:
++	case NETDEV_CHANGEUPPER:
++	case NETDEV_CHANGEADDR:
++		break;
++	default:
++		return NOTIFY_DONE;
++	}
+ 
+-	ret = ppe_vlan_restore();
+-	ppe_vlan.n_maps = 0;
+-	pr_info("qcom_ppe: vlan_xlt: tables restored%s\n", ret ? " (with errors)" : "");
++	if (ppe_vlan_dev_relevant(dev))
++		mod_delayed_work(system_wq, &ppe_vlan.work,
++				 msecs_to_jiffies(PPE_VLAN_SETTLE_MS));
+ 
+-	return ret;
++	return NOTIFY_DONE;
+ }
+ 
+ /**
+- * ppe_vlan_l3_if_get() - L3 interface for a DSA user port under vlan_xlt.
++ * ppe_vlan_l3_if_get() - L3 interface for a DSA user port.
+  * @dev: DSA user netdevice of a tag_8021q switch.
+  * @l3_if: L3 interface of the port's PVID (bridge VID or standalone VID).
+  * @mac: if not NULL, the MAC address of that L3 interface.
+  *
+  * Callable under RCU.
+  *
+- * Return: 0, or -ENOENT if vlan_xlt is not applied or the PVID has no map.
++ * Return: 0, or -ENOENT if the tables are not in place or the PVID has
++ * no map.
+  */
+ int ppe_vlan_l3_if_get(const struct net_device *dev, u32 *l3_if, u8 *mac)
+ {
+@@ -632,53 +663,25 @@
+ #endif
+ }
+ 
+-static int ppe_vlan_param_set(const char *val, const struct kernel_param *kp)
+-{
+-	bool on;
+-	int ret;
+-
+-	ret = kstrtobool(val, &on);
+-	if (ret)
+-		return ret;
+-
+-	/* A value given at module load is ignored: only a runtime write,
+-	 * after the PPE and the switch are up, changes anything.
+-	 */
+-	if (!ppe_vlan.ppe_dev) {
+-		pr_warn("qcom_ppe: vlan_xlt=%d ignored, write it at runtime\n", on);
+-		return 0;
+-	}
+-
+-	rtnl_lock();
+-	mutex_lock(&ppe_vlan_lock);
+-	ret = on ? ppe_vlan_apply() : ppe_vlan_revert();
+-	mutex_unlock(&ppe_vlan_lock);
+-	rtnl_unlock();
+-
+-	return ret;
+-}
+-
+ static int ppe_vlan_param_get(char *buf, const struct kernel_param *kp)
+ {
+ 	return sysfs_emit(buf, "%d\n", ppe_vlan.applied);
+ }
+ 
+ static const struct kernel_param_ops ppe_vlan_param_ops = {
+-	.set = ppe_vlan_param_set,
+ 	.get = ppe_vlan_param_get,
+ };
+-module_param_cb(vlan_xlt, &ppe_vlan_param_ops, NULL, 0644);
++module_param_cb(vlan_xlt, &ppe_vlan_param_ops, NULL, 0444);
+ MODULE_PARM_DESC(vlan_xlt,
+-		 "Experimental: 1 programs ingress VLAN translation, VSI and L3 interface per tag_8021q PVID, 0 restores the tables");
++		 "1 while the VLAN translation, VSI and L3 interface tables for a tag_8021q conduit are in place (read only)");
+ 
+ /* ---- debugfs: read only ----------------------------------------------
+  *
+  * /sys/kernel/debug/ppe/vlan_xlt: state, the maps, and the raw words of
+- * every table entry vlan_xlt may write plus a few related ones, one line
+- * per entry: absolute address (hex, no 0x) and the words as 0x%08X, the
+- * format of the devmem dump helper used on the stock firmware. Unlike
+- * that helper, all-zero entries are printed too. The MAC words of the
+- * egress L3 interfaces are masked.
++ * every table entry written here plus a few related ones, one line per
++ * entry: absolute address (hex, no 0x) and the words as 0x%08X, the
++ * format of the devmem dump helper used on the stock firmware. All-zero
++ * entries are printed too. MAC words are masked.
+  */
+ 
+ /* Physical base of the PPE register space, for the absolute addresses. */
+@@ -729,22 +732,20 @@
+ 		return -ENODEV;
+ 	}
+ 
+-	seq_printf(seq, "vlan_xlt %d\n", ppe_vlan.applied);
++	seq_printf(seq, "vlan_xlt %d changes %u\n", ppe_vlan.applied, ppe_vlan.changes);
+ 	if (ppe_vlan.applied) {
+-		seq_printf(seq, "conduit %s ppe port %u\n", ppe_vlan.conduit, ppe_vlan.port);
++		seq_printf(seq, "conduit %s ppe port %u routing %s\n", ppe_vlan.conduit,
++			   ppe_vlan.port, ppe_vlan.route ? "on" : "off");
+ 		for (i = 0; i < ppe_vlan.n_maps; i++) {
+ 			m = &ppe_vlan.maps[i];
+-			seq_printf(seq, "map vid %u rule %u vsi %u l3_if %u %s\n",
+-				   m->vid, m->rule, m->vsi, m->l3_if, m->name);
++			seq_printf(seq, "map vid %u rule %u vsi %u l3_if %u my_mac %u %s\n",
++				   m->vid, m->rule, m->vsi, m->l3_if, m->my_mac, m->name);
+ 		}
+ 		seq_printf(seq, "saved %d entries\n", ppe_vlan.n_saved);
+-		seq_printf(seq, "options l3vp_unbind=%d mymac_wan_only=%d tag_delete=%d route=%d\n",
+-			   ppe_vlan.l3vp_unbind, ppe_vlan.mymac_wan_only,
+-			   ppe_vlan.tag_delete, ppe_vlan.route);
+-	}
+-	seq_printf(seq, "next options l3vp_unbind=%d mymac_wan_only=%d tag_delete=%d\n",
+-		   ppe_vlan_opt_l3vp_unbind, ppe_vlan_opt_mymac_wan_only,
+-		   ppe_vlan_opt_tag_delete);
++	} else {
++		seq_printf(seq, "not in place: %s\n",
++			   ppe_vlan.reason ? ppe_vlan.reason : "not looked at yet");
++	}
+ 
+ 	ppe_vlan_dbg_table(seq, "xlt-rule", PPE_XLT_RULE_TBL_ADDR,
+ 			   PPE_XLT_RULE_TBL_INC, PPE_VLAN_RULE_BASE,
+@@ -769,7 +770,7 @@
+ 			   PPE_MY_MAC_TBL_ENTRIES, 2, true);
+ 	ppe_vlan_dbg_table(seq, "l3-vp-port", PPE_L3_VP_PORT_TBL_ADDR,
+ 			   PPE_L3_VP_PORT_TBL_INC, 0, 3, PPE_L3_VP_PORT_TBL_WORDS, false);
+-	/* Related, never written here (port-eg-vlan: port 0 with tag_delete). */
++	/* Related, never written here. */
+ 	ppe_vlan_dbg_table(seq, "ro vlan-port-vp", PPE_VLAN_PORT_VP_TBL_ADDR,
+ 			   PPE_VLAN_PORT_VP_TBL_INC, 0, 3, 4, false);
+ 	ppe_vlan_dbg_table(seq, "ro port-eg-vlan", PPE_PORT_EG_VLAN_TBL_ADDR,
+@@ -792,6 +793,7 @@
+ void ppe_vlan_init(struct ppe_device *ppe_dev)
+ {
+ 	struct resource *res;
++	int ret;
+ 
+ 	mutex_lock(&ppe_vlan_lock);
+ 	ppe_vlan.ppe_dev = ppe_dev;
+@@ -804,13 +806,28 @@
+ 	if (ppe_dev->debugfs_root)
+ 		debugfs_create_file("vlan_xlt", 0444, ppe_dev->debugfs_root,
+ 				    NULL, &ppe_vlan_dbg_fops);
++
++	INIT_DELAYED_WORK(&ppe_vlan.work, ppe_vlan_work_fn);
++	ppe_vlan.nb.notifier_call = ppe_vlan_netdev_event;
++	ret = register_netdevice_notifier(&ppe_vlan.nb);
++	if (ret) {
++		ppe_vlan.nb.notifier_call = NULL;
++		dev_warn(ppe_dev->dev, "vlan_xlt: no netdevice notifier: %d\n", ret);
++		return;
++	}
++	/* The DSA tree may already be up (module loaded late). */
++	mod_delayed_work(system_wq, &ppe_vlan.work, msecs_to_jiffies(PPE_VLAN_SETTLE_MS));
+ }
+ 
+ void ppe_vlan_exit(struct ppe_device *ppe_dev)
+ {
++	if (ppe_vlan.nb.notifier_call)
++		unregister_netdevice_notifier(&ppe_vlan.nb);
++	cancel_delayed_work_sync(&ppe_vlan.work);
++
+ 	rtnl_lock();
+ 	mutex_lock(&ppe_vlan_lock);
+-	ppe_vlan_revert();
++	ppe_vlan_remove();
+ 	ppe_vlan.ppe_dev = NULL;
+ 	mutex_unlock(&ppe_vlan_lock);
+ 	rtnl_unlock();
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_vlan.h
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_vlan.h
+@@ -12,8 +12,7 @@
+ 
+ int ppe_vlan_xlt_rule_set(struct ppe_device *ppe_dev, u32 index, u32 port,
+ 			  u16 cvid, bool valid);
+-int ppe_vlan_xlt_action_set(struct ppe_device *ppe_dev, u32 index, u32 vsi,
+-			    bool del_ctag);
++int ppe_vlan_xlt_action_set(struct ppe_device *ppe_dev, u32 index, u32 vsi);
+ int ppe_vlan_vsi_set(struct ppe_device *ppe_dev, u32 vsi, u8 members,
+ 		     u8 flood);
+ int ppe_vlan_eg_vsi_tag_set(struct ppe_device *ppe_dev, u32 vsi, u32 val);

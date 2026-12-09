@@ -1,0 +1,286 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] net: dsa: qca8386: add VLAN table access for tag_8021q
+
+Add access to the switch VLAN table (VTU_FUNC0/FUNC1 at 0x610/0x614,
+QCA8337 layout) and the tag_8021q VLAN ops on top of it: a user port
+gets the VID untagged and as its PVID, the CPU port gets it tagged.
+
+The VTU code is adapted from the mainline qca8k driver,
+drivers/net/dsa/qca/qca8k-common.c (qca8k_busy_wait(),
+qca8k_vlan_access(), qca8k_vlan_add(), qca8k_vlan_del() and the PVID
+part of qca8k_port_vlan_add(); Copyright (C) 2009 Felix Fietkau,
+2011-2012 Gabor Juhos, 2015, 2019 The Linux Foundation, 2016 John
+Crispin). Changes: a VID whose READ comes back invalid starts with no
+member port, deleting from an invalid VID does nothing, and the
+last-member check covers the seven switch-core ports.
+
+DSA calls the tag_8021q ops only while tag_8021q is registered on the
+switch, so with the default QCA tagger nothing here runs. The bridge
+VLAN ops (port_vlan_add/del/filtering) are not added: DSA would call
+them on every bridge join (configure_vlan_while_not_filtering) and
+program the VLAN table and the PVIDs under the QCA tagger too.
+
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/drivers/net/dsa/qca/qca8386.c
++++ b/drivers/net/dsa/qca/qca8386.c
+@@ -116,6 +116,38 @@
+ #define   QCA8386_EGREES_VLAN_PORT_MASK(_i)	(GENMASK(11, 0) << QCA8386_EGREES_VLAN_PORT_SHIFT(_i))
+ #define   QCA8386_EGREES_VLAN_PORT(_i, x)	((x) << QCA8386_EGREES_VLAN_PORT_SHIFT(_i))
+ 
++/* VLAN table (VTU), same layout as qca8k (QCA8337). FUNC0 holds the entry,
++ * FUNC1 the command. FUNC0 has a 2-bit egress mode for each of the seven
++ * switch-core ports, whether or not DSA uses the port.
++ */
++#define QCA8386_REG_VTU_FUNC0			0x610
++#define   QCA8386_VTU_FUNC0_VALID		BIT(20)
++#define   QCA8386_VTU_FUNC0_IVL_EN		BIT(19)
++#define   QCA8386_VTU_FUNC0_EG_MODE_PORT_SHIFT(_i)	(4 + (_i) * 2)
++#define   QCA8386_VTU_FUNC0_EG_MODE_PORT_MASK(_i)	\
++		(GENMASK(1, 0) << QCA8386_VTU_FUNC0_EG_MODE_PORT_SHIFT(_i))
++#define   QCA8386_VTU_FUNC0_EG_MODE_PORT(_i, x)	\
++		((x) << QCA8386_VTU_FUNC0_EG_MODE_PORT_SHIFT(_i))
++#define   QCA8386_VTU_EG_MODE_UNMOD		0x0
++#define   QCA8386_VTU_EG_MODE_UNTAG		0x1
++#define   QCA8386_VTU_EG_MODE_TAG		0x2
++#define   QCA8386_VTU_EG_MODE_NOT		0x3
++#define QCA8386_REG_VTU_FUNC1			0x614
++#define   QCA8386_VTU_FUNC1_BUSY		BIT(31)
++#define   QCA8386_VTU_FUNC1_VID_MASK		GENMASK(27, 16)
++#define   QCA8386_VTU_FUNC1_FULL		BIT(4)
++#define QCA8386_VTU_PORTS			7
++#define QCA8386_BUSY_WAIT_TIMEOUT_MS		2000
++
++enum qca8386_vlan_cmd {
++	QCA8386_VLAN_FLUSH = 1,
++	QCA8386_VLAN_LOAD = 2,
++	QCA8386_VLAN_PURGE = 3,
++	QCA8386_VLAN_REMOVE_PORT = 4,
++	QCA8386_VLAN_NEXT = 5,
++	QCA8386_VLAN_READ = 6,
++};
++
+ #define QCA8386_REG_MODULE_EN			0x030
+ #define   QCA8386_MODULE_EN_MIB			BIT(0)
+ #define QCA8386_REG_MIB				0x034
+@@ -637,6 +669,211 @@
+ 		qca8386_rmw(priv, QCA8386_REG_PORT_STATUS(port), mask, 0);
+ }
+ 
++/* ---- VLAN table --------------------------------------------------------
++ *
++ * Adapted from the mainline qca8k driver (drivers/net/dsa/qca/qca8k-common.c:
++ * qca8k_busy_wait(), qca8k_vlan_access(), qca8k_vlan_add(), qca8k_vlan_del()
++ * and the PVID part of qca8k_port_vlan_add()). Differences: a VID whose READ
++ * comes back invalid starts as "no port is a member" instead of whatever
++ * FUNC0 held, deleting from an invalid VID is a no-op, and the last-member
++ * check covers the seven switch-core ports.
++ *
++ * Only tag_8021q uses this table (see the tag_8021q ops below). The bridge
++ * VLAN ops (port_vlan_add/del/filtering) are deliberately not implemented:
++ * DSA would call them on every bridge join even with the QCA tagger, and
++ * this driver does not touch the VLAN table in that mode.
++ *
++ * Callers must not hold the MDIO bus lock: every register access takes it.
++ * A whole VTU sequence runs under priv->reg_mutex.
++ */
++
++static int qca8386_busy_wait(struct qca8386_priv *priv, u32 reg, u32 mask)
++{
++	u32 val;
++
++	return regmap_read_poll_timeout(priv->regmap, reg, val, !(val & mask), 0,
++					QCA8386_BUSY_WAIT_TIMEOUT_MS * USEC_PER_MSEC);
++}
++
++static int qca8386_vlan_access(struct qca8386_priv *priv,
++			       enum qca8386_vlan_cmd cmd, u16 vid)
++{
++	u32 reg;
++	int ret;
++
++	/* Set the command and VLAN index */
++	reg = QCA8386_VTU_FUNC1_BUSY;
++	reg |= cmd;
++	reg |= FIELD_PREP(QCA8386_VTU_FUNC1_VID_MASK, vid);
++
++	/* Write the function register triggering the table access */
++	ret = qca8386_write(priv, QCA8386_REG_VTU_FUNC1, reg);
++	if (ret)
++		return ret;
++
++	/* wait for completion */
++	ret = qca8386_busy_wait(priv, QCA8386_REG_VTU_FUNC1, QCA8386_VTU_FUNC1_BUSY);
++	if (ret)
++		return ret;
++
++	/* Check for table full violation when adding an entry */
++	if (cmd == QCA8386_VLAN_LOAD) {
++		ret = qca8386_read(priv, QCA8386_REG_VTU_FUNC1, &reg);
++		if (ret < 0)
++			return ret;
++		if (reg & QCA8386_VTU_FUNC1_FULL)
++			return -ENOMEM;
++	}
++
++	return 0;
++}
++
++static int qca8386_vlan_add(struct qca8386_priv *priv, u8 port, u16 vid,
++			    bool untagged)
++{
++	u32 reg;
++	int ret, i;
++
++	/* VLAN 0 is treated as untagged while preserving the tag on egress. */
++	if (vid == 0)
++		return 0;
++
++	mutex_lock(&priv->reg_mutex);
++	ret = qca8386_vlan_access(priv, QCA8386_VLAN_READ, vid);
++	if (ret < 0)
++		goto out;
++
++	ret = qca8386_read(priv, QCA8386_REG_VTU_FUNC0, &reg);
++	if (ret < 0)
++		goto out;
++
++	if (!(reg & QCA8386_VTU_FUNC0_VALID)) {
++		reg = 0;
++		for (i = 0; i < QCA8386_VTU_PORTS; i++)
++			reg |= QCA8386_VTU_FUNC0_EG_MODE_PORT(i, QCA8386_VTU_EG_MODE_NOT);
++	}
++
++	reg |= QCA8386_VTU_FUNC0_VALID | QCA8386_VTU_FUNC0_IVL_EN;
++	reg &= ~QCA8386_VTU_FUNC0_EG_MODE_PORT_MASK(port);
++	reg |= QCA8386_VTU_FUNC0_EG_MODE_PORT(port, untagged ?
++					      QCA8386_VTU_EG_MODE_UNTAG :
++					      QCA8386_VTU_EG_MODE_TAG);
++
++	ret = qca8386_write(priv, QCA8386_REG_VTU_FUNC0, reg);
++	if (ret)
++		goto out;
++	ret = qca8386_vlan_access(priv, QCA8386_VLAN_LOAD, vid);
++
++out:
++	mutex_unlock(&priv->reg_mutex);
++
++	return ret;
++}
++
++static int qca8386_vlan_del(struct qca8386_priv *priv, u8 port, u16 vid)
++{
++	u32 reg, mask;
++	int ret, i;
++	bool del;
++
++	if (vid == 0)
++		return 0;
++
++	mutex_lock(&priv->reg_mutex);
++	ret = qca8386_vlan_access(priv, QCA8386_VLAN_READ, vid);
++	if (ret < 0)
++		goto out;
++
++	ret = qca8386_read(priv, QCA8386_REG_VTU_FUNC0, &reg);
++	if (ret < 0)
++		goto out;
++
++	if (!(reg & QCA8386_VTU_FUNC0_VALID))
++		goto out;
++
++	reg &= ~QCA8386_VTU_FUNC0_EG_MODE_PORT_MASK(port);
++	reg |= QCA8386_VTU_FUNC0_EG_MODE_PORT(port, QCA8386_VTU_EG_MODE_NOT);
++
++	/* Check if we're the last member to be removed */
++	del = true;
++	for (i = 0; i < QCA8386_VTU_PORTS; i++) {
++		mask = QCA8386_VTU_FUNC0_EG_MODE_PORT(i, QCA8386_VTU_EG_MODE_NOT);
++
++		if ((reg & mask) != mask) {
++			del = false;
++			break;
++		}
++	}
++
++	if (del) {
++		ret = qca8386_vlan_access(priv, QCA8386_VLAN_PURGE, vid);
++	} else {
++		ret = qca8386_write(priv, QCA8386_REG_VTU_FUNC0, reg);
++		if (ret)
++			goto out;
++		ret = qca8386_vlan_access(priv, QCA8386_VLAN_LOAD, vid);
++	}
++
++out:
++	mutex_unlock(&priv->reg_mutex);
++
++	return ret;
++}
++
++/* Port default VID: ingress CVID/SVID and the default egress VID. */
++static int qca8386_port_pvid_set(struct qca8386_priv *priv, int port, u16 vid)
++{
++	int ret;
++
++	ret = qca8386_rmw(priv, QCA8386_EGRESS_VLAN(port),
++			  QCA8386_EGREES_VLAN_PORT_MASK(port),
++			  QCA8386_EGREES_VLAN_PORT(port, vid));
++	if (ret)
++		return ret;
++
++	return qca8386_write(priv, QCA8386_REG_PORT_VLAN_CTRL0(port),
++			     QCA8386_PORT_VLAN_CVID(vid) |
++			     QCA8386_PORT_VLAN_SVID(vid));
++}
++
++/* tag_8021q VLANs. DSA calls these only while tag_8021q is registered on
++ * this switch (ds->tag_8021q_ctx set), i.e. never with the QCA tagger.
++ * User ports get the VID untagged and as PVID, the CPU port tagged.
++ */
++static int qca8386_tag_8021q_vlan_add(struct dsa_switch *ds, int port, u16 vid,
++				      u16 flags)
++{
++	bool untagged = flags & BRIDGE_VLAN_INFO_UNTAGGED;
++	bool pvid = flags & BRIDGE_VLAN_INFO_PVID;
++	struct qca8386_priv *priv = ds->priv;
++	int ret;
++
++	ret = qca8386_vlan_add(priv, port, vid, untagged);
++	if (ret) {
++		dev_err(priv->dev, "failed to add VID %u to port %d: %d\n",
++			vid, port, ret);
++		return ret;
++	}
++
++	if (pvid)
++		ret = qca8386_port_pvid_set(priv, port, vid);
++
++	return ret;
++}
++
++static int qca8386_tag_8021q_vlan_del(struct dsa_switch *ds, int port, u16 vid)
++{
++	struct qca8386_priv *priv = ds->priv;
++	int ret;
++
++	ret = qca8386_vlan_del(priv, port, vid);
++	if (ret)
++		dev_err(priv->dev, "failed to delete VID %u from port %d: %d\n",
++			vid, port, ret);
++
++	return ret;
++}
++
+ /* ---- DSA / phylink ops ------------------------------------------------- */
+ 
+ static enum dsa_tag_protocol
+@@ -1054,6 +1291,8 @@
+ 	.get_strings		= qca8386_get_strings,
+ 	.get_ethtool_stats	= qca8386_get_ethtool_stats,
+ 	.get_sset_count		= qca8386_get_sset_count,
++	.tag_8021q_vlan_add	= qca8386_tag_8021q_vlan_add,
++	.tag_8021q_vlan_del	= qca8386_tag_8021q_vlan_del,
+ };
+ 
+ /* ---- probe / remove ---------------------------------------------------- */

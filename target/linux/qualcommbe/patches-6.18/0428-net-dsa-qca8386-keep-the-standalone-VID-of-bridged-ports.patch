@@ -1,0 +1,61 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] net: dsa: qca8386: keep the standalone VID of bridged ports
+
+dsa_tag_8021q_bridge_join() removes the standalone VID of a port that
+joins a VLAN-unaware bridge. Frames the CPU sends to that one port
+without going through the bridge carry no offload_fwd_mark and are
+still tagged with the standalone VID: the netfilter flowtable towards
+a LAN client (the flowtable resolves br-lan down to the bridge port),
+and link-local frames sent on the port itself. With the 802.1Q lookup
+in secure mode a VID that is not in the VLAN table is dropped.
+
+Keep the standalone VID in the VLAN table while the port is bridged:
+the port untagged, the CPU port tagged, no other member. The PVID stays
+the bridge VID, so receive is unchanged, and the entry cannot carry
+frames to any other port. On bridge leave tag_8021q adds the
+standalone VID back itself (and makes it the PVID again).
+
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/drivers/net/dsa/qca/qca8386.c
++++ b/drivers/net/dsa/qca/qca8386.c
+@@ -1299,6 +1299,7 @@
+ 				    struct netlink_ext_ack *extack)
+ {
+ 	struct qca8386_priv *priv = ds->priv;
++	u16 vid;
+ 	int ret;
+ 
+ 	if (priv->tag_proto != DSA_TAG_PROTO_VSC73XX_8021Q)
+@@ -1314,10 +1315,30 @@
+ 	if (ret)
+ 		return ret;
+ 
++	/* dsa_tag_8021q_bridge_join() took the port's standalone VID out of
++	 * the VLAN table. Frames the CPU sends to this one port without the
++	 * bridge (no offload_fwd_mark: the netfilter flowtable towards a LAN
++	 * client, link-local frames) are still tagged with it, and the
++	 * secure 802.1Q lookup would drop them. Keep it: port untagged, CPU
++	 * tagged. The PVID stays the bridge VID, so receive is unchanged, and
++	 * no other port is a member, so it cannot leak. On leave tag_8021q
++	 * adds the standalone VID back itself.
++	 */
++	vid = dsa_tag_8021q_standalone_vid(dsa_to_port(ds, port));
++	ret = qca8386_vlan_add(priv, port, vid, true);
++	if (!ret)
++		ret = qca8386_vlan_add(priv, QCA8386_CPU_PORT, vid, false);
++	if (ret)
++		goto err_leave;
++
+ 	ret = qca8386_update_port_member(priv, port, bridge.dev, true);
+ 	if (ret)
+-		dsa_tag_8021q_bridge_leave(ds, port, bridge);
++		goto err_leave;
++
++	return 0;
+ 
++err_leave:
++	dsa_tag_8021q_bridge_leave(ds, port, bridge);
+ 	return ret;
+ }
+ 

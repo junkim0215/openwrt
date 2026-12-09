@@ -1,0 +1,86 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] net: dsa: qca8386: flood to the user ports under tag_8021q
+
+setup() floods broadcast and unknown unicast/multicast to the CPU port
+only. With the QCA header that is enough: the CPU names the egress
+ports of every frame it sends. With tag_8021q a frame from the CPU is
+forwarded by the normal lookup, so a broadcast such as a DHCP DISCOVER
+or an ARP request from the CPU port can only flood back to its own
+port and is dropped; the WAN never got an address.
+
+While tag_8021q is in use, flood to every DSA port. The VLAN table in
+secure mode and the port lookup member masks still limit each flood
+to the ports of its VID. IGMP/MLD stay CPU only. The QCA tagger value
+is saved and restored on switch back.
+
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/drivers/net/dsa/qca/qca8386.c
++++ b/drivers/net/dsa/qca/qca8386.c
+@@ -274,6 +274,8 @@
+ 	struct mutex reg_mutex;
+ 	/* DSA_TAG_PROTO_QCA (default) or DSA_TAG_PROTO_VSC73XX_8021Q */
+ 	enum dsa_tag_protocol tag_proto;
++	/* GLOBAL_FW_CTRL1 as set up for the QCA tagger, restored on switch back */
++	u32 fw_ctrl1_qca;
+ 	struct dentry *dbg_dir;
+ 	u8 switch_id;
+ 	u8 switch_revision;
+@@ -941,6 +943,8 @@
+ static int qca8386_tag_8021q_enable(struct qca8386_priv *priv)
+ {
+ 	struct dsa_switch *ds = priv->ds;
++	struct dsa_port *dp;
++	u32 ports, val;
+ 	int ret;
+ 
+ 	/* Without bridge numbers DSA gives every bridge num 0, and tag_8021q
+@@ -966,8 +970,38 @@
+ 	if (ret)
+ 		goto err_lookup;
+ 
++	/* setup() floods unknown unicast/multicast and broadcast to the CPU
++	 * port only. That is enough with the QCA header, where the CPU names
++	 * the egress ports of every frame it sends. With tag_8021q a frame
++	 * from the CPU goes through the normal lookup, so a broadcast (DHCP,
++	 * ARP) or a frame to a not yet learned address from the CPU port
++	 * could only flood back to the CPU port and was dropped. Flood to
++	 * every DSA port; the VLAN table (secure mode) and the port lookup
++	 * member masks still bound each flood to the ports of its VID.
++	 * IGMP/MLD stay CPU only.
++	 */
++	ret = qca8386_read(priv, QCA8386_REG_GLOBAL_FW_CTRL1, &priv->fw_ctrl1_qca);
++	if (ret)
++		goto err_hdr;
++
++	ports = 0;
++	dsa_switch_for_each_available_port(dp, ds)
++		ports |= BIT(dp->index);
++
++	val = priv->fw_ctrl1_qca;
++	val &= ~(QCA8386_FW_CTRL1_BC_DP_MASK | QCA8386_FW_CTRL1_MC_DP_MASK |
++		 QCA8386_FW_CTRL1_UC_DP_MASK);
++	val |= FIELD_PREP(QCA8386_FW_CTRL1_BC_DP_MASK, ports) |
++	       FIELD_PREP(QCA8386_FW_CTRL1_MC_DP_MASK, ports) |
++	       FIELD_PREP(QCA8386_FW_CTRL1_UC_DP_MASK, ports);
++	ret = qca8386_write(priv, QCA8386_REG_GLOBAL_FW_CTRL1, val);
++	if (ret)
++		goto err_hdr;
++
+ 	return 0;
+ 
++err_hdr:
++	qca8386_cpu_hdr_set(priv, QCA8386_PORT_HDR_CTRL_ALL);
+ err_lookup:
+ 	qca8386_lookup_vlan_mode_set(priv, QCA8386_PORT_LOOKUP_VLAN_MODE_NONE);
+ 	dsa_tag_8021q_unregister(ds);
+@@ -981,7 +1015,8 @@
+ 	struct dsa_port *dp;
+ 	int ret;
+ 
+-	ret = qca8386_cpu_hdr_set(priv, QCA8386_PORT_HDR_CTRL_ALL);
++	ret = qca8386_write(priv, QCA8386_REG_GLOBAL_FW_CTRL1, priv->fw_ctrl1_qca);
++	ret |= qca8386_cpu_hdr_set(priv, QCA8386_PORT_HDR_CTRL_ALL);
+ 	ret |= qca8386_lookup_vlan_mode_set(priv, QCA8386_PORT_LOOKUP_VLAN_MODE_NONE);
+ 
+ 	dsa_tag_8021q_unregister(ds);

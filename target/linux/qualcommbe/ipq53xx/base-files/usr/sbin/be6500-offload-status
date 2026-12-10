@@ -31,6 +31,11 @@ grep -qs " $dbg " /proc/mounts || mount -t debugfs none $dbg
 	for p in flow_offload vlan_xlt flow_allow pcs_adpt_reset_after_clk; do
 		echo "$p $(cat $mod/$p 2>/dev/null)"
 	done
+	echo "== switch QinQ (tagged WAN)"
+	echo "qca8386.qinq $(cat /sys/module/qca8386/parameters/qinq 2>/dev/null)"
+	grep '^qinq' $dbg/qca8386/ports 2>/dev/null
+	echo "-- VLAN devices"
+	cat /proc/net/vlan/config 2>/dev/null | tail -n +3
 	echo "== firewall"
 	echo "flow_offloading $(uci -q get firewall.@defaults[0].flow_offloading)"
 	echo "flow_offloading_hw $(uci -q get firewall.@defaults[0].flow_offloading_hw)"
@@ -40,6 +45,8 @@ grep -qs " $dbg " /proc/mounts || mount -t debugfs none $dbg
 	echo "br-lan vlan_filtering $(cat /sys/class/net/br-lan/bridge/vlan_filtering 2>/dev/null)"
 	echo "== hardware flows"
 	cat $dbg/ppe/offload_flows 2>/dev/null || echo "engine not loaded"
+	echo "== offload declines (attempts)"
+	cat $dbg/ppe/offload_declines 2>/dev/null
 	echo "== PPE VLAN tables"
 	cat $dbg/ppe/vlan_xlt
 	echo "== switch ports"
@@ -57,7 +64,7 @@ grep -qs " $dbg " /proc/mounts || mount -t debugfs none $dbg
 	echo "== links"
 	ip link
 	echo "== kernel log"
-	dmesg | grep -iE 'qca8386|ppe_offload|vlan_xlt|be6500-offload|decode source|edma|qcom_ppe|CPU port receive|PCS adapter|rcg didn|diag:' | tail -60
+	dmesg | grep -iE 'qca8386|ppe_offload|vlan_xlt|be6500-offload|decode source|edma|qcom_ppe|CPU port receive|PCS adapter|QinQ|rcg didn|diag:' | tail -60
 } 2>&1 | sed -E \
 	-e 's/([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}/xx:xx:xx:xx:xx:xx/g' \
 	-e 's/([0-9]{1,3}\.){3}[0-9]{1,3}/x.x.x.x/g' \

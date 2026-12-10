@@ -8,29 +8,28 @@ VID 10 is not in the VLAN table, the WAN port drops the frame (MIB
 Filtered). Sending works, because the switch reads the outer tag_8021q
 tag and removes only that one.
 
-Put the switch into QinQ mode the way the vendor firmware configures
-it: S-TPID 0x8100, the CPU port a core port, the user ports edge ports.
-An edge port gives every frame the default S-VID (the tag_8021q PVID,
-already written as S-VID and C-VID) whatever tag it carries, so the
-lookup sees the same VIDs as before and a customer tag reaches the CPU
-behind the tag_8021q tag, which the tagger removes. The tag from the
-CPU (0x8100) is the S-tag on the core port, with the same VIDs; a user
-port removes only that tag. VLAN propagation is turned off on the DSA
-ports, MAX_FRAME_SIZE leaves room for the second tag.
+Add a QinQ mode: S-TPID 0x8100, the CPU port a core port, the user
+ports edge ports, so that the lookup uses the tag_8021q PVID as S-VID
+and a customer tag passes behind it. Measured on the Xiaomi BE6500: an
+edge port without TLS (transparent LAN service) makes up a C-tag for
+untagged frames, which then reach the CPU with two tags; the CPU port
+without VLAN propagation and without TLS filters the frames from the
+CPU. So the user ports get TLS and the CPU port keeps propagation by
+default; qca8386.qinq_opts selects other combinations for testing
+(TLS and propagation per side, a VLAN 0 entry). MAX_FRAME_SIZE leaves
+room for the second tag.
 
-It is applied when tag_8021q is set up, before the conduit carries
-traffic. Every register is read back; on any failure the C-VLAN mode is
-restored with a warning and tag_8021q goes on without it. Leaving
-tag_8021q restores the registers. qca8386.qinq (0644): 0 C-VLAN mode,
-1 QinQ (default), 2 QinQ with the chip's VLAN propagation setting;
-applied when written. debugfs qca8386/ports shows the mode and
-SERVICE_TAG.
+Off by default (qca8386.qinq=0): written at run time, 1 applies it and
+0 restores the C-VLAN mode; qinq_opts is applied when written too.
+Every register is read back; on any failure the C-VLAN mode is restored
+with a warning. Leaving tag_8021q restores the registers. debugfs
+qca8386/ports shows the mode and SERVICE_TAG.
 
 Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
 ---
 --- a/drivers/net/dsa/qca/qca8386.c
 +++ b/drivers/net/dsa/qca/qca8386.c
-@@ -100,6 +100,21 @@
+@@ -100,6 +100,23 @@
  #define QCA8386_REG_MAX_FRAME_SIZE		0x078
  #define   QCA8386_MAX_FRAME_SIZE_MTU		GENMASK(13, 0)
  
@@ -39,7 +38,8 @@ Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
 + * PORT_VLAN_CTRL1 COREP_EN makes a port a core port, on which a tag with
 + * the S-TPID is the S-tag; on an edge port (COREP_EN clear) every frame
 + * is untagged for the S-VLAN and gets the port's default S-VID, and a
-+ * customer tag stays part of the frame. PROP_EN is VLAN propagation
++ * customer tag stays part of the frame. TLS_EN (transparent LAN service)
++ * makes a port pass frames as they are, PROP_EN is VLAN propagation
 + * (C-tag fields carried into the S-tag).
 + */
 +#define QCA8386_REG_SERVICE_TAG			0x048
@@ -47,26 +47,27 @@ Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
 +#define   QCA8386_SERVICE_TAG_TPID		GENMASK(15, 0)
 +#define QCA8386_REG_PORT_VLAN_CTRL1(_i)		(0x424 + (_i) * 8)
 +#define   QCA8386_PORT_VLAN_CTRL1_COREP_EN	BIT(9)
++#define   QCA8386_PORT_VLAN_CTRL1_TLS_EN	BIT(7)
 +#define   QCA8386_PORT_VLAN_CTRL1_PROP_EN	BIT(6)
 +
  #define QCA8386_REG_GLOBAL_FW_CTRL0		0x620
  #define   QCA8386_GLOBAL_FW_CTRL0_CPU_PORT_EN	BIT(10)
  
-@@ -285,6 +300,13 @@ struct qca8386_priv {
+@@ -285,6 +302,13 @@ struct qca8386_priv {
  	u32 fw_ctrl1_qca;
  	/* MAX_FRAME_SIZE as set up for the QCA tagger, restored on switch back */
  	u32 max_frame_qca;
 +	/* QinQ mode under tag_8021q, see qca8386_qinq_apply(): whether it is
 +	 * on, and SERVICE_TAG and PORT_VLAN_CTRL1 as they were before it.
 +	 */
-+	bool qinq_on;
++	bool qinq_on, qinq_vid0;
 +	u32 qinq_svc_tag;
 +	u32 qinq_vlan1[QCA8386_NUM_PORTS];
 +	char qinq_state[128];
  	/* CPU port receive check after the conduit comes up, see
  	 * qca8386_cpu_rx_check_work().
  	 */
-@@ -959,6 +981,221 @@ static int qca8386_lookup_vlan_mode_set(
+@@ -959,6 +983,304 @@ static int qca8386_lookup_vlan_mode_set(
  	return 0;
  }
  
@@ -77,28 +78,40 @@ Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
 + * customer tag (an ISP VLAN, wan.N) then has a VID tag_8021q never puts in
 + * the VLAN table and is dropped at the WAN port (MIB "Filtered").
 + *
-+ * QinQ mode, as the vendor firmware configures this switch (S-TPID 0x8100,
-+ * CPU-facing ports core, the others edge): user ports are edge ports, so
-+ * every frame they receive gets the port's default S-VID (the tag_8021q
-+ * PVID, written as S-VID and C-VID by qca8386_port_pvid_set()) whatever
-+ * tag it carries, and the lookup uses that S-VID. The CPU port is a core
-+ * port: the 802.1Q tag tag_8021q and the PPE put on frames from the CPU
-+ * has the S-TPID and is the S-tag, with the same VIDs as before. Towards
-+ * the CPU the switch adds the S-tag with TPID 0x8100 in front of any
-+ * customer tag; on a user port it removes only the S-tag. Untagged
-+ * traffic sees the same VIDs, members and egress modes as in the C-VLAN
-+ * mode.
++ * QinQ mode: S-TPID 0x8100, the CPU port a core port, the user ports edge
++ * ports. The lookup uses the S-VID: on an edge port the port's default
++ * S-VID (the tag_8021q PVID, written as S-VID and C-VID by
++ * qca8386_port_pvid_set()), on the core port the VID of the tag the CPU
++ * and the PPE send (TPID 0x8100 = S-TPID), the same VIDs as before.
 + *
-+ * VLAN propagation is turned off on the DSA ports (the vendor CPU port
-+ * has it off): it would carry C-tag fields of a customer frame into the
-+ * S-tag.
++ * What the switch does with the C-tag (measured on the BE6500):
++ * - an edge port without TLS classifies an untagged frame as C-tagged
++ *   with its default C-VID, and the core port sends it to the CPU with
++ *   both tags, [S PVID][C PVID]; the tagger removes one. With TLS
++ *   (transparent LAN service) the edge port takes every frame as it is:
++ *   no C-tag is made up, a customer tag stays part of the frame, so the
++ *   CPU gets [S PVID] or [S PVID][C customer];
++ * - on the core port, without VLAN propagation and without TLS, frames
++ *   from the CPU are filtered (their C-VID is the port default, 1, which
++ *   is in no VLAN entry); with propagation they pass.
++ * VLAN propagation on an edge port would carry customer C-tag fields
++ * into the S-tag.
 + *
-+ * Applied when tag_8021q is set up, before the conduit carries traffic,
-+ * and again whenever qca8386.qinq is written. Every register is read back;
-+ * on a failed write or a value that does not read back the switch is put
-+ * back into the C-VLAN mode with a warning.
++ * Off by default: qca8386.qinq=1 turns it on at run time, 0 off; the
++ * register choices are qca8386.qinq_opts (bits below, default TLS on the
++ * user ports). Both are applied when written. Every register is read
++ * back; on a failed write or a value that does not read back the switch
++ * is put back into the C-VLAN mode with a warning.
 + */
-+static unsigned int qca8386_qinq = 1;
++#define QCA8386_QINQ_USER_TLS		BIT(0)	/* TLS on the user ports */
++#define QCA8386_QINQ_USER_PROP		BIT(1)	/* keep propagation on the user ports */
++#define QCA8386_QINQ_CPU_TLS		BIT(2)	/* TLS on the CPU port */
++#define QCA8386_QINQ_CPU_NOPROP		BIT(3)	/* propagation off on the CPU port */
++#define QCA8386_QINQ_VID0		BIT(4)	/* VLAN entry VID 0, DSA ports unmodified */
++#define QCA8386_QINQ_OPTS		GENMASK(4, 0)
++
++static unsigned int qca8386_qinq;
++static unsigned int qca8386_qinq_opts = QCA8386_QINQ_USER_TLS;
 +static struct qca8386_priv *qca8386_qinq_priv;
 +
 +static int qca8386_qinq_frame_size(struct qca8386_priv *priv, unsigned int tags)
@@ -106,6 +119,42 @@ Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
 +	return qca8386_rmw(priv, QCA8386_REG_MAX_FRAME_SIZE, QCA8386_MAX_FRAME_SIZE_MTU,
 +			   FIELD_GET(QCA8386_MAX_FRAME_SIZE_MTU, priv->max_frame_qca) +
 +			   tags * VLAN_HLEN);
++}
++
++/* VLAN entry VID 0 with every DSA port "unmodified", or none. */
++static int qca8386_qinq_vid0(struct qca8386_priv *priv, bool add)
++{
++	struct dsa_port *dp;
++	u32 reg = 0, val;
++	int ret, i;
++
++	for (i = 0; i < QCA8386_VTU_PORTS; i++)
++		reg |= QCA8386_VTU_FUNC0_EG_MODE_PORT(i, QCA8386_VTU_EG_MODE_NOT);
++	dsa_switch_for_each_available_port(dp, priv->ds) {
++		reg &= ~QCA8386_VTU_FUNC0_EG_MODE_PORT_MASK(dp->index);
++		reg |= QCA8386_VTU_FUNC0_EG_MODE_PORT(dp->index, QCA8386_VTU_EG_MODE_UNMOD);
++	}
++	reg |= QCA8386_VTU_FUNC0_VALID | QCA8386_VTU_FUNC0_IVL_EN;
++
++	mutex_lock(&priv->reg_mutex);
++	if (!add) {
++		ret = qca8386_vlan_access(priv, QCA8386_VLAN_PURGE, 0);
++		goto out;
++	}
++
++	ret = qca8386_write(priv, QCA8386_REG_VTU_FUNC0, reg);
++	ret = ret ?: qca8386_vlan_access(priv, QCA8386_VLAN_LOAD, 0);
++	ret = ret ?: qca8386_vlan_access(priv, QCA8386_VLAN_READ, 0);
++	ret = ret ?: qca8386_read(priv, QCA8386_REG_VTU_FUNC0, &val);
++	if (!ret && val != reg) {
++		dev_warn(priv->dev, "QinQ: VLAN 0 entry reads 0x%08x, wrote 0x%08x\n",
++			 val, reg);
++		ret = -EIO;
++	}
++out:
++	mutex_unlock(&priv->reg_mutex);
++
++	return ret;
 +}
 +
 +/* Undo qca8386_qinq_on(), whether it completed or not. */
@@ -122,6 +171,11 @@ Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
 +		ret = qca8386_write(priv, QCA8386_REG_PORT_VLAN_CTRL1(dp->index),
 +				    priv->qinq_vlan1[dp->index]);
 +		err = err ?: ret;
++	}
++	if (priv->qinq_vid0) {
++		ret = qca8386_qinq_vid0(priv, false);
++		err = err ?: ret;
++		priv->qinq_vid0 = false;
 +	}
 +	ret = qca8386_qinq_frame_size(priv, 1);
 +	err = err ?: ret;
@@ -153,7 +207,7 @@ Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
 +	return 0;
 +}
 +
-+static int qca8386_qinq_on(struct qca8386_priv *priv, unsigned int mode, u32 *where)
++static int qca8386_qinq_on(struct qca8386_priv *priv, unsigned int opts, u32 *where)
 +{
 +	struct dsa_port *dp;
 +	u32 want, val;
@@ -185,11 +239,28 @@ Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
 +	    FIELD_GET(QCA8386_MAX_FRAME_SIZE_MTU, priv->max_frame_qca) + 2 * VLAN_HLEN)
 +		return -EIO;
 +
++	if (opts & QCA8386_QINQ_VID0) {
++		*where = QCA8386_REG_VTU_FUNC0;
++		priv->qinq_vid0 = true;
++		ret = qca8386_qinq_vid0(priv, true);
++		if (ret)
++			return ret;
++	}
++
 +	dsa_switch_for_each_available_port(dp, priv->ds) {
-+		want = priv->qinq_vlan1[dp->index] & ~QCA8386_PORT_VLAN_CTRL1_COREP_EN;
-+		if (dsa_port_is_cpu(dp))
++		bool cpu = dsa_port_is_cpu(dp);
++		bool tls = opts & (cpu ? QCA8386_QINQ_CPU_TLS : QCA8386_QINQ_USER_TLS);
++		bool prop = cpu ? !(opts & QCA8386_QINQ_CPU_NOPROP) :
++				  !!(opts & QCA8386_QINQ_USER_PROP);
++
++		want = priv->qinq_vlan1[dp->index] &
++		       ~(QCA8386_PORT_VLAN_CTRL1_COREP_EN | QCA8386_PORT_VLAN_CTRL1_TLS_EN);
++		if (cpu)
 +			want |= QCA8386_PORT_VLAN_CTRL1_COREP_EN;
-+		if (mode == 1)
++		if (tls)
++			want |= QCA8386_PORT_VLAN_CTRL1_TLS_EN;
++		/* Propagation: as the chip has it, or off. */
++		if (!prop)
 +			want &= ~QCA8386_PORT_VLAN_CTRL1_PROP_EN;
 +		*where = QCA8386_REG_PORT_VLAN_CTRL1(dp->index);
 +		ret = qca8386_qinq_write_check(priv, *where, want);
@@ -206,10 +277,12 @@ Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
 +	return qca8386_qinq_write_check(priv, QCA8386_REG_SERVICE_TAG, want);
 +}
 +
-+/* Set the mode qca8386.qinq asks for. Only while tag_8021q is in use;
-+ * never fails the caller: on error the switch stays in the C-VLAN mode.
++/* Set what qca8386.qinq and qca8386.qinq_opts ask for. Only while
++ * tag_8021q is in use; never fails the caller: on error the switch stays
++ * in the C-VLAN mode.
 + */
-+static void qca8386_qinq_apply(struct qca8386_priv *priv, unsigned int mode)
++static void qca8386_qinq_apply(struct qca8386_priv *priv, unsigned int mode,
++			       unsigned int opts)
 +{
 +	u32 where = 0;
 +	int ret, err;
@@ -225,11 +298,11 @@ Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
 +	if (!mode) {
 +		snprintf(priv->qinq_state, sizeof(priv->qinq_state),
 +			 "off (qinq=0): C-VLAN mode, tagged WAN receive not possible");
-+		dev_info(priv->dev, "QinQ mode off (qinq=0)\n");
++		dev_info(priv->dev, "QinQ mode off\n");
 +		return;
 +	}
 +
-+	ret = qca8386_qinq_on(priv, mode, &where);
++	ret = qca8386_qinq_on(priv, opts, &where);
 +	if (ret) {
 +		err = qca8386_qinq_off(priv);
 +		dev_warn(priv->dev,
@@ -242,65 +315,76 @@ Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
 +	}
 +
 +	snprintf(priv->qinq_state, sizeof(priv->qinq_state),
-+		 "on (qinq=%u): S-TPID 0x8100, port 0 core, user ports edge, VLAN propagation %s",
-+		 mode, mode == 1 ? "off" : "as before");
-+	dev_info(priv->dev, "QinQ mode on: S-TPID 0x8100, port 0 core, user ports edge (qinq=%u)\n",
-+		 mode);
++		 "on (qinq=1 qinq_opts=0x%02x): S-TPID 0x8100, port 0 core, user ports edge",
++		 opts);
++	dev_info(priv->dev, "QinQ mode on: S-TPID 0x8100, port 0 core, user ports edge, opts 0x%02x\n",
++		 opts);
 +}
 +
 +static int qca8386_qinq_param_set(const char *val, const struct kernel_param *kp)
 +{
++	unsigned int *store = kp->arg, max, v;
 +	struct qca8386_priv *priv;
-+	unsigned int mode;
 +	int ret;
 +
-+	ret = kstrtouint(val, 0, &mode);
++	ret = kstrtouint(val, 0, &v);
 +	if (ret)
 +		return ret;
-+	if (mode > 2)
++	max = store == &qca8386_qinq ? 1 : QCA8386_QINQ_OPTS;
++	if (v > max)
 +		return -EINVAL;
 +
 +	/* On the kernel command line, before the switch exists. */
 +	if (!READ_ONCE(qca8386_qinq_priv)) {
-+		WRITE_ONCE(qca8386_qinq, mode);
++		WRITE_ONCE(*store, v);
 +		return 0;
 +	}
 +
 +	/* The tagger changes under RTNL too. */
 +	rtnl_lock();
-+	WRITE_ONCE(qca8386_qinq, mode);
++	WRITE_ONCE(*store, v);
 +	priv = qca8386_qinq_priv;
 +	if (priv && priv->tag_proto == DSA_TAG_PROTO_VSC73XX_8021Q)
-+		qca8386_qinq_apply(priv, mode);
++		qca8386_qinq_apply(priv, qca8386_qinq, qca8386_qinq_opts);
 +	rtnl_unlock();
 +
 +	return 0;
 +}
 +
++static int qca8386_qinq_param_get(char *buf, const struct kernel_param *kp)
++{
++	unsigned int v = *(unsigned int *)kp->arg;
++
++	return sysfs_emit(buf, kp->arg == &qca8386_qinq ? "%u\n" : "0x%02x\n", v);
++}
++
 +static const struct kernel_param_ops qca8386_qinq_ops = {
 +	.set = qca8386_qinq_param_set,
-+	.get = param_get_uint,
++	.get = qca8386_qinq_param_get,
 +};
 +module_param_cb(qinq, &qca8386_qinq_ops, &qca8386_qinq, 0644);
 +MODULE_PARM_DESC(qinq,
-+		 "Under tag_8021q: 0 C-VLAN mode (no tagged WAN receive), 1 QinQ mode with VLAN propagation off (default), 2 QinQ mode, propagation as before; applied when written");
++		 "Under tag_8021q: 1 QinQ mode (tagged WAN receive), 0 C-VLAN mode (default); applied when written");
++module_param_cb(qinq_opts, &qca8386_qinq_ops, &qca8386_qinq_opts, 0644);
++MODULE_PARM_DESC(qinq_opts,
++		 "QinQ register choices: 0x01 TLS on user ports (default), 0x02 keep propagation on user ports, 0x04 TLS on the CPU port, 0x08 propagation off on the CPU port, 0x10 VLAN 0 entry; applied when written");
 +
  static int qca8386_tag_8021q_enable(struct qca8386_priv *priv)
  {
  	struct dsa_switch *ds = priv->ds;
-@@ -1031,6 +1268,11 @@ static int qca8386_tag_8021q_enable(stru
+@@ -1031,6 +1353,11 @@ static int qca8386_tag_8021q_enable(stru
  	if (ret)
  		goto err_flood;
  
 +	/* Last, and never a reason to refuse tag_8021q: a failure leaves the
 +	 * C-VLAN mode set up above.
 +	 */
-+	qca8386_qinq_apply(priv, READ_ONCE(qca8386_qinq));
++	qca8386_qinq_apply(priv, READ_ONCE(qca8386_qinq), READ_ONCE(qca8386_qinq_opts));
 +
  	return 0;
  
  err_flood:
-@@ -1050,7 +1292,9 @@ static void qca8386_tag_8021q_disable(st
+@@ -1050,7 +1377,9 @@ static void qca8386_tag_8021q_disable(st
  	struct dsa_port *dp;
  	int ret;
  
@@ -311,7 +395,7 @@ Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
  	ret |= qca8386_write(priv, QCA8386_REG_GLOBAL_FW_CTRL1, priv->fw_ctrl1_qca);
  	ret |= qca8386_cpu_hdr_set(priv, QCA8386_PORT_HDR_CTRL_ALL);
  	ret |= qca8386_lookup_vlan_mode_set(priv, QCA8386_PORT_LOOKUP_VLAN_MODE_NONE);
-@@ -1602,8 +1846,9 @@ static const struct dsa_switch_ops qca83
+@@ -1602,8 +1931,9 @@ static const struct dsa_switch_ops qca83
  
  static int qca8386_dbg_ports_show(struct seq_file *s, void *unused)
  {
@@ -323,7 +407,7 @@ Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
  		"FW_CTRL1", "EGRESS_VLAN01", "EGRESS_VLAN23", "EGRESS_VLAN45", "EGRESS_VLAN6" };
  	struct qca8386_priv *priv = s->private;
  	u32 st, hdr, v0, v1, lk, val;
-@@ -1614,6 +1859,8 @@ static int qca8386_dbg_ports_show(struct
+@@ -1614,6 +1944,8 @@ static int qca8386_dbg_ports_show(struct
  		   "not run (conduit not up yet)");
  	seq_printf(s, "tagger %s\n", priv->tag_proto == DSA_TAG_PROTO_QCA ?
  		   "qca" : "vsc73xx-8021q");
@@ -332,7 +416,7 @@ Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
  	seq_puts(s, "port status     hdr_ctrl   vlan_ctrl0 vlan_ctrl1 lookup\n");
  	for (i = 0; i < QCA8386_CORE_PORTS; i++) {
  		ret = qca8386_read(priv, QCA8386_REG_PORT_STATUS(i), &st);
-@@ -1905,9 +2152,14 @@ static int qca8386_sw_probe(struct mdio_
+@@ -1905,9 +2237,14 @@ static int qca8386_sw_probe(struct mdio_
  
  	dev_set_drvdata(priv->dev, priv);
  
@@ -348,7 +432,7 @@ Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
  
  	qca8386_debugfs_init(priv);
  
-@@ -1932,6 +2184,10 @@ static void qca8386_sw_remove(struct mdi
+@@ -1932,6 +2269,10 @@ static void qca8386_sw_remove(struct mdi
  	cancel_delayed_work_sync(&priv->cpu_rx_work);
  	debugfs_remove_recursive(priv->dbg_dir);
  

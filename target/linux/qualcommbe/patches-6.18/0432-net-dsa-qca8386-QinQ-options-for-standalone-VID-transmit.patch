@@ -1,0 +1,144 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] net: dsa: qca8386: QinQ options for standalone VID transmit
+
+In the QinQ mode a user port, an edge port, sends only frames with its
+own default S-VID. The CPU's frames to a bridged LAN port with the
+port's standalone VID, which the netfilter flowtable sends directly on
+the port, are filtered at the CPU port (measured on the Xiaomi BE6500).
+Add two qca8386.qinq_opts bits to compare ways around it at run time:
+
+- 0x20: set the VLAN_TRANS egress translation filter bypass bit (its
+  effect on this check is not documented; read back, restored when the
+  QinQ mode goes off);
+- 0x40: have the tag_8021q tagger send every frame to a port of a
+  VLAN-unaware bridge with the bridge VID (dsa_switch
+  tag_8021q_bridge_tx).
+
+debugfs qca8386/ports shows VLAN_TRANS and the tagger flag. Both are
+off unless selected; the QinQ mode itself stays off by default.
+
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/drivers/net/dsa/qca/qca8386.c
++++ b/drivers/net/dsa/qca/qca8386.c
+@@ -305,8 +305,8 @@ struct qca8386_priv {
+ 	/* QinQ mode under tag_8021q, see qca8386_qinq_apply(): whether it is
+ 	 * on, and SERVICE_TAG and PORT_VLAN_CTRL1 as they were before it.
+ 	 */
+-	bool qinq_on, qinq_vid0;
+-	u32 qinq_svc_tag;
++	bool qinq_on, qinq_vid0, qinq_trans;
++	u32 qinq_svc_tag, qinq_vlan_trans;
+ 	u32 qinq_vlan1[QCA8386_NUM_PORTS];
+ 	char qinq_state[128];
+ 	/* CPU port receive check after the conduit comes up, see
+@@ -1020,7 +1020,22 @@ static int qca8386_lookup_vlan_mode_set(
+ #define QCA8386_QINQ_CPU_TLS		BIT(2)	/* TLS on the CPU port */
+ #define QCA8386_QINQ_CPU_NOPROP		BIT(3)	/* propagation off on the CPU port */
+ #define QCA8386_QINQ_VID0		BIT(4)	/* VLAN entry VID 0, DSA ports unmodified */
+-#define QCA8386_QINQ_OPTS		GENMASK(4, 0)
++#define QCA8386_QINQ_EG_BYPASS		BIT(5)	/* VLAN_TRANS egress filter bypass */
++#define QCA8386_QINQ_BRIDGE_TX		BIT(6)	/* bridge VID for bridged ports (tagger) */
++#define QCA8386_QINQ_OPTS		GENMASK(6, 0)
++
++/* In the QinQ mode a user (edge) port sends only frames with its own
++ * default S-VID: the CPU's frames to a bridged LAN port with the port's
++ * standalone VID (software flowtable) are filtered at the CPU port
++ * (measured). Two ways around it, for testing:
++ * - EG_BYPASS: VLAN_TRANS (global) bit 1, "egress translation filter
++ *   bypass" in the isisc layout; whether it lifts this check is not
++ *   documented;
++ * - BRIDGE_TX: the tagger sends every frame to a port of a VLAN-unaware
++ *   bridge with the bridge VID (struct dsa_switch tag_8021q_bridge_tx).
++ */
++#define QCA8386_REG_VLAN_TRANS			0x418
++#define   QCA8386_VLAN_TRANS_EG_FLTR_BYPASS	BIT(1)
+ 
+ static unsigned int qca8386_qinq;
+ static unsigned int qca8386_qinq_opts = QCA8386_QINQ_USER_TLS;
+@@ -1078,6 +1093,7 @@ static int qca8386_qinq_off(struct qca83
+ 	if (!priv->qinq_on)
+ 		return 0;
+ 
++	WRITE_ONCE(priv->ds->tag_8021q_bridge_tx, false);
+ 	err = qca8386_write(priv, QCA8386_REG_SERVICE_TAG, priv->qinq_svc_tag);
+ 	dsa_switch_for_each_available_port(dp, priv->ds) {
+ 		ret = qca8386_write(priv, QCA8386_REG_PORT_VLAN_CTRL1(dp->index),
+@@ -1089,6 +1105,11 @@ static int qca8386_qinq_off(struct qca83
+ 		err = err ?: ret;
+ 		priv->qinq_vid0 = false;
+ 	}
++	if (priv->qinq_trans) {
++		ret = qca8386_write(priv, QCA8386_REG_VLAN_TRANS, priv->qinq_vlan_trans);
++		err = err ?: ret;
++		priv->qinq_trans = false;
++	}
+ 	ret = qca8386_qinq_frame_size(priv, 1);
+ 	err = err ?: ret;
+ 
+@@ -1180,13 +1201,33 @@ static int qca8386_qinq_on(struct qca838
+ 			return ret;
+ 	}
+ 
++	if (opts & QCA8386_QINQ_EG_BYPASS) {
++		*where = QCA8386_REG_VLAN_TRANS;
++		ret = qca8386_read(priv, QCA8386_REG_VLAN_TRANS, &priv->qinq_vlan_trans);
++		if (ret)
++			return ret;
++		priv->qinq_trans = true;
++		ret = qca8386_qinq_write_check(priv, QCA8386_REG_VLAN_TRANS,
++					       priv->qinq_vlan_trans |
++					       QCA8386_VLAN_TRANS_EG_FLTR_BYPASS);
++		if (ret)
++			return ret;
++	}
++
+ 	/* The mode switch itself last, with the S-TPID in the same write. */
+ 	want = priv->qinq_svc_tag & ~(QCA8386_SERVICE_TAG_STAG_MODE | QCA8386_SERVICE_TAG_TPID);
+ 	want |= QCA8386_SERVICE_TAG_STAG_MODE |
+ 		FIELD_PREP(QCA8386_SERVICE_TAG_TPID, ETH_P_8021Q);
+ 	*where = QCA8386_REG_SERVICE_TAG;
+ 
+-	return qca8386_qinq_write_check(priv, QCA8386_REG_SERVICE_TAG, want);
++	ret = qca8386_qinq_write_check(priv, QCA8386_REG_SERVICE_TAG, want);
++	if (ret)
++		return ret;
++
++	if (opts & QCA8386_QINQ_BRIDGE_TX)
++		WRITE_ONCE(priv->ds->tag_8021q_bridge_tx, true);
++
++	return 0;
+ }
+ 
+ /* Set what qca8386.qinq and qca8386.qinq_opts ask for. Only while
+@@ -1279,7 +1320,7 @@ MODULE_PARM_DESC(qinq,
+ 		 "Under tag_8021q: 1 QinQ mode (tagged WAN receive), 0 C-VLAN mode (default); applied when written");
+ module_param_cb(qinq_opts, &qca8386_qinq_ops, &qca8386_qinq_opts, 0644);
+ MODULE_PARM_DESC(qinq_opts,
+-		 "QinQ register choices: 0x01 TLS on user ports (default), 0x02 keep propagation on user ports, 0x04 TLS on the CPU port, 0x08 propagation off on the CPU port, 0x10 VLAN 0 entry; applied when written");
++		 "QinQ register choices: 0x01 TLS on user ports (default), 0x02 keep propagation on user ports, 0x04 TLS on the CPU port, 0x08 propagation off on the CPU port, 0x10 VLAN 0 entry, 0x20 VLAN_TRANS egress filter bypass, 0x40 bridge VID for frames to bridged ports; applied when written");
+ 
+ static int qca8386_tag_8021q_enable(struct qca8386_priv *priv)
+ {
+@@ -1931,9 +1972,10 @@ static const struct dsa_switch_ops qca83
+ 
+ static int qca8386_dbg_ports_show(struct seq_file *s, void *unused)
+ {
+-	static const u32 glob[] = { 0x030, 0x048, 0x078, 0x620, 0x624, 0x0c70, 0x0c74, 0x0c78,
+-				    0x0c7c };
+-	static const char * const glob_name[] = { "MODULE_EN", "SERVICE_TAG", "MAX_FRAME", "FW_CTRL0",
++	static const u32 glob[] = { 0x030, 0x048, 0x078, 0x418, 0x620, 0x624, 0x0c70, 0x0c74,
++				    0x0c78, 0x0c7c };
++	static const char * const glob_name[] = { "MODULE_EN", "SERVICE_TAG", "MAX_FRAME",
++		"VLAN_TRANS", "FW_CTRL0",
+ 		"FW_CTRL1", "EGRESS_VLAN01", "EGRESS_VLAN23", "EGRESS_VLAN45", "EGRESS_VLAN6" };
+ 	struct qca8386_priv *priv = s->private;
+ 	u32 st, hdr, v0, v1, lk, val;
+@@ -1946,6 +1988,7 @@ static int qca8386_dbg_ports_show(struct
+ 		   "qca" : "vsc73xx-8021q");
+ 	seq_printf(s, "qinq %s\n", priv->qinq_state[0] ? priv->qinq_state :
+ 		   "off (QCA tagger)");
++	seq_printf(s, "qinq_bridge_tx %d\n", READ_ONCE(priv->ds->tag_8021q_bridge_tx));
+ 	seq_puts(s, "port status     hdr_ctrl   vlan_ctrl0 vlan_ctrl1 lookup\n");
+ 	for (i = 0; i < QCA8386_CORE_PORTS; i++) {
+ 		ret = qca8386_read(priv, QCA8386_REG_PORT_STATUS(i), &st);

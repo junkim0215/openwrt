@@ -1,0 +1,25 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Xiaomi BE6500: receive packet steering over all CPUs
+# (network packet_steering=2). Without it the default heuristic finds
+# the EDMA receive interrupts already spread over the four CPUs and
+# leaves RPS off, so the stack work of a flow stays on the CPU that took
+# its interrupt. Measured with 2: wired software path 910 -> 1645
+# Mbit/s, Wi-Fi download (4 streams) 600 -> 850 Mbit/s.
+#
+# Only when packet_steering is not set: a value chosen by the user (also
+# kept through a sysupgrade) is left as it is. steering_flows is not
+# touched.
+
+. /lib/functions.sh
+
+[ "$(board_name)" = "xiaomi,be6500" ] || exit 0
+
+uci -q get network.@globals[0] >/dev/null || uci -q set network.globals=globals
+[ -n "$(uci -q get network.@globals[0].packet_steering)" ] && exit 0
+
+uci -q set network.@globals[0].packet_steering='2'
+uci -q commit network
+
+exit 0

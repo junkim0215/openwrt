@@ -1,0 +1,153 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] net: ethernet: qualcomm: ppe: tagged WAN on a DSA port: room and decline counters
+
+A VLAN upper of a DSA user port (wan.10 on the Xiaomi BE6500, behind a
+tag_8021q conduit) puts a second 802.1Q tag on the conduit. The
+conduit's MTU covers only the tagger's tag, so give the PPE port's
+MRU/MTU one more VLAN_HLEN; the L3 interface entries keep the netdevice
+MTU, and frames up to the old limit are handled as before.
+
+Flows through such a VLAN were already left to software (the ingress
+key names a device that is not an EDMA port, the egress push is refused
+on a DSA port). Decline them explicitly and early, with the reason, in
+both directions. Count those declines and the hairpin declines in a new
+read-only debugfs file, ppe/offload_declines (attempts: the flowtable
+offers a declined flow again on its refresh).
+
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_port.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_port.c
+@@ -535,7 +535,13 @@ static int edma_port_change_mtu(struct n
+ 
+ 	netdev->mtu = mtu;
+ 
+-	ret = ppe_port_set_maxframe(port_priv->ppe_port, mtu);
++	/* Room for one 802.1Q tag beyond the MTU in the port's MRU/MTU: a
++	 * DSA conduit's MTU covers its tagger's tag, not a VLAN upper of a
++	 * user port on top (wan.10 behind tag_8021q: 1500 + 2 tags). The
++	 * port rejects only what is larger than this; the L3 interface
++	 * entries keep the netdevice MTU.
++	 */
++	ret = ppe_port_set_maxframe(port_priv->ppe_port, mtu + VLAN_HLEN);
+ 	if (ret)
+ 		return ret;
+ 
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_offload.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_offload.c
+@@ -206,6 +206,13 @@
+ /* No EDMA port owns this L3 interface index. */
+ #define PPE_OFFLOAD_L3_IF_NONE U32_MAX
+ 
++/* Declines counted for the offload_declines debugfs file. They count
++ * attempts: the flowtable offers a declined flow again on its refresh.
++ */
++static atomic64_t ppe_offload_decl_hairpin;
++static atomic64_t ppe_offload_decl_dsa_vlan_in;
++static atomic64_t ppe_offload_decl_dsa_vlan_out;
++
+ /* Total number of hardware-addressable flow-table slots, derived from
+  * the width of the index field hardware reports a HASH-mode add's
+  * result in -- used to size priv->flow_owner (see struct
+@@ -1030,6 +1037,7 @@ static int ppe_offload_flow_replace(stru
+ 	const struct flow_action_entry *act;
+ 	bool vlan_push_seen = false;
+ 	bool ingress_vlan_bad = false;
++	bool ingress_dsa_vlan = false;
+ 	bool dst_on_ingress = false;
+ 	bool src_via_ingress = false;
+ 	bool ingress_dsa = false;
+@@ -1231,6 +1239,14 @@ static int ppe_offload_flow_replace(stru
+ 	if (idev) {
+ 		struct net_device *l3dev = idev;
+ 
++#if IS_ENABLED(CONFIG_NET_DSA)
++		/* A VLAN upper of a DSA user port (wan.10 behind tag_8021q):
++		 * the parser does not classify past the second tag, and the
++		 * VLAN has no L3 interface of its own. Software path.
++		 */
++		if (ingress_vlan_vid && dsa_user_dev_check(idev))
++			ingress_dsa_vlan = true;
++#endif
+ 		if (ingress_vlan_vid) {
+ 			/* The tag must name a VLAN upper of the very device
+ 			 * the frames arrive on. A DSA user port is excluded:
+@@ -1288,6 +1304,12 @@ static int ppe_offload_flow_replace(stru
+ 	}
+ 	rcu_read_unlock();
+ 
++	if (ingress_dsa_vlan) {
++		atomic64_inc(&ppe_offload_decl_dsa_vlan_in);
++		return ppe_offload_decline("ingress ifindex %d vlan %u on a dsa user port (tagged wan), software path",
++					    meta.key->ingress_ifindex, ingress_vlan_vid);
++	}
++
+ 	if (ingress_vlan_bad)
+ 		return ppe_offload_decline("ingress ifindex %d has no vlan %u upper",
+ 					    meta.key->ingress_ifindex, ingress_vlan_vid);
+@@ -1396,6 +1418,20 @@ static int ppe_offload_flow_replace(stru
+ 	if (!odev || !eth.seen)
+ 		return ppe_offload_decline("odev=%d eth.seen=%d", !!odev, eth.seen);
+ 
++#if IS_ENABLED(CONFIG_NET_DSA)
++	/* The other direction of the above: towards a VLAN upper of a DSA
++	 * user port. The nexthop would need the tag_8021q tag and the
++	 * VLAN's tag both. Software path.
++	 */
++	if ((vlan_push_seen || is_vlan_dev(odev)) &&
++	    dsa_user_dev_check(is_vlan_dev(odev) ? vlan_dev_real_dev(odev) : odev)) {
++		atomic64_inc(&ppe_offload_decl_dsa_vlan_out);
++		return ppe_offload_decline("odev=%s vlan %u on a dsa user port (tagged wan), software path",
++					    netdev_name(odev), vlan_push_seen ? vlan_push_vid :
++					    vlan_dev_vlan_id(odev));
++	}
++#endif
++
+ 	/* IPv6 is routed as is: the entry has no rewrite to offer beyond
+ 	 * the nexthop's L2 and the hop limit, so any address or port
+ 	 * change (NAT66, NPTv6) is declined -- see the file comment. A
+@@ -1561,9 +1597,11 @@ static int ppe_offload_flow_replace(stru
+ 	 * the conduit) would also match frames from the other VLAN of that
+ 	 * port.
+ 	 */
+-	if (ingress_l3_if == egress_l3_if)
++	if (ingress_l3_if == egress_l3_if) {
++		atomic64_inc(&ppe_offload_decl_hairpin);
+ 		return ppe_offload_decline("odev=%s hairpin to its own ingress L3 interface",
+ 					    netdev_name(odev));
++	}
+ 
+ 	mutex_lock(&priv->lock);
+ 
+@@ -3264,15 +3302,29 @@ static int ppe_offload_dbg_flows_show(st
+ }
+ DEFINE_SHOW_ATTRIBUTE(ppe_offload_dbg_flows);
+ 
++/* offload_declines: counted declines since boot (attempts, see above). */
++static int ppe_offload_dbg_declines_show(struct seq_file *seq, void *unused)
++{
++	seq_printf(seq, "hairpin %lld\n", atomic64_read(&ppe_offload_decl_hairpin));
++	seq_printf(seq, "dsa_vlan_ingress %lld\n", atomic64_read(&ppe_offload_decl_dsa_vlan_in));
++	seq_printf(seq, "dsa_vlan_egress %lld\n", atomic64_read(&ppe_offload_decl_dsa_vlan_out));
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(ppe_offload_dbg_declines);
++
+ /**
+- * ppe_offload_debugfs_init() - Create the offload_flows debugfs file.
++ * ppe_offload_debugfs_init() - Create the offload_flows and offload_declines files.
+  * @ppe_dev: PPE device, after ppe_debugfs_setup().
+  */
+ void ppe_offload_debugfs_init(struct ppe_device *ppe_dev)
+ {
+-	if (ppe_dev->offload && ppe_dev->debugfs_root)
++	if (ppe_dev->offload && ppe_dev->debugfs_root) {
+ 		debugfs_create_file("offload_flows", 0444, ppe_dev->debugfs_root,
+ 				    ppe_dev->offload, &ppe_offload_dbg_flows_fops);
++		debugfs_create_file("offload_declines", 0444, ppe_dev->debugfs_root,
++				    NULL, &ppe_offload_dbg_declines_fops);
++	}
+ }
+ 
+ /**

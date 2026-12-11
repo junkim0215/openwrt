@@ -120,9 +120,12 @@
 			compatible = "spi-nand";
 			reg = <0>;
 			nand-ecc-engine = <&qpic_nand>;
-			/* Must match the stock bootloader: BCH 4-bit per 512 bytes */
-			nand-ecc-strength = <4>;
-			nand-ecc-step-size = <512>;
+			/*
+			 * No fixed ECC strength: units ship with different
+			 * chips and the stock bootloader uses the one each chip
+			 * asks for (4-bit for the ESMT F50D1G41LB, which asks
+			 * for 1, 8-bit for the GigaDevice GD5F1GM7RExxG).
+			 */
 
 			/* Same layout as the stock firmware (/proc/mtd). */
 			partitions {

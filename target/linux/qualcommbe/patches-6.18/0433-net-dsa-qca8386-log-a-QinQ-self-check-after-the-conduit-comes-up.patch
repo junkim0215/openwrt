@@ -1,0 +1,280 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] net: dsa: qca8386: log a QinQ self-check after the conduit comes up
+
+Two faults seen while bringing up the QinQ mode left every register
+as written and the traffic wrong: the SoC's frames filtered on the CPU
+port, and WAN frames reaching the SoC with an extra tag. Neither shows
+in a register read-back.
+
+When the CPU port receive check passes, compare the counters between
+its reads (normally +5 s and +30 s after the conduit came up): port 0
+Filtered against the frames port 0 received, and the wan port's
+RxGoodByte (on the wire, with FCS) against the wan netdevice's rx_bytes
+(4 bytes per frame normally, 0 with an extra tag). Log one line with
+the numbers and a verdict, and show it in debugfs qca8386/ports.
+
+qca8386.qinq_selfcheck: 1 log only (default), 0 off. Nothing is changed
+on a fault; whether to act on it is decided from these logs.
+
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/drivers/net/dsa/qca/qca8386.c
++++ b/drivers/net/dsa/qca/qca8386.c
+@@ -49,6 +49,7 @@
+ #include <linux/debugfs.h>
+ #include <linux/seq_file.h>
+ #include <linux/workqueue.h>
++#include <linux/math64.h>
+ #include <linux/rtnetlink.h>
+ #include <linux/pcs/pcs-qcom-ipq9574.h>
+ 
+@@ -285,6 +286,16 @@ static const struct qca8386_mib_desc qca
+ 	MIB_DESC(1, 0xac, "TxUnicast"),
+ };
+ 
++/* Counters the QinQ self-check compares, see qca8386_qinq_selfcheck_step(). */
++struct qca8386_selfcheck_sample {
++	u64 p0_rx;		/* port 0 RxUnicast + RxBroad + RxMulti */
++	u64 p0_filtered;	/* port 0 Filtered */
++	u64 wan_rx;		/* wan port RxUnicast + RxBroad + RxMulti */
++	u64 wan_bytes;		/* wan port RxGoodByte (includes the FCS) */
++	u64 nd_packets;		/* wan netdevice rx_packets */
++	u64 nd_bytes;		/* wan netdevice rx_bytes */
++};
++
+ struct qca8386_priv {
+ 	struct device *dev;
+ 	struct mii_bus *bus;
+@@ -319,6 +330,11 @@ struct qca8386_priv {
+ 	unsigned int cpu_rx_step;
+ 	unsigned int cpu_rx_resets;
+ 	char cpu_rx_state[192];
++	/* QinQ self-check (log only), see qca8386_qinq_selfcheck_step(). */
++	struct qca8386_selfcheck_sample sc0;
++	bool sc_have0;
++	unsigned int sc_t0;
++	char sc_state[256];
+ 	struct dentry *dbg_dir;
+ 	u8 switch_id;
+ 	u8 switch_revision;
+@@ -1035,6 +1051,8 @@ static int qca8386_lookup_vlan_mode_set(
+ 
+ static unsigned int qca8386_qinq = 1;
+ static unsigned int qca8386_qinq_opts = QCA8386_QINQ_USER_TLS | QCA8386_QINQ_EG_BYPASS;
++/* qca8386.qinq_selfcheck, see qca8386_qinq_selfcheck_step() */
++static unsigned int qca8386_qinq_selfcheck = 1;
+ static struct qca8386_priv *qca8386_qinq_priv;
+ 
+ static int qca8386_qinq_frame_size(struct qca8386_priv *priv, unsigned int tags)
+@@ -1980,6 +1998,8 @@ static int qca8386_dbg_ports_show(struct
+ 		   "qca" : "vsc73xx-8021q");
+ 	seq_printf(s, "qinq %s\n", priv->qinq_state[0] ? priv->qinq_state :
+ 		   "off (QCA tagger)");
++	seq_printf(s, "qinq_selfcheck %s\n", priv->sc_state[0] ? priv->sc_state :
++		   (READ_ONCE(qca8386_qinq_selfcheck) ? "not run yet" : "off (qinq_selfcheck=0)"));
+ 	seq_puts(s, "port status     hdr_ctrl   vlan_ctrl0 vlan_ctrl1 lookup\n");
+ 	for (i = 0; i < QCA8386_CORE_PORTS; i++) {
+ 		ret = qca8386_read(priv, QCA8386_REG_PORT_STATUS(i), &st);
+@@ -2065,6 +2085,186 @@ static void qca8386_debugfs_init(struct
+ #define QCA8386_CPU_RX_LAST		30
+ #define QCA8386_CPU_RX_RECHECK		5
+ 
++/* ---- QinQ self-check, log only -------------------------------------------
++ *
++ * Two QinQ faults seen while bringing the mode up leave the registers
++ * right and the traffic wrong: frames from the SoC filtered on the CPU
++ * port (port 0 Filtered grows with what the SoC sends), and frames from
++ * the WAN reaching the SoC with an extra tag. Between the two
++ * cpu_rx_check reads after the FCS check passed (normally +5 s and
++ * +30 s after the conduit came up, past the few Filtered frames of the
++ * boot itself) compare:
++ * - port 0 Filtered against the frames port 0 received from the SoC;
++ * - the wan port's RxGoodByte (on the wire, with FCS) against the wan
++ *   netdevice's rx_bytes (after the tagger, no FCS): 4 bytes per frame
++ *   normally, 0 with an extra 4-byte tag; more than that when frames
++ *   do not reach the netdevice (hardware-forwarded flows, drops).
++ * One kernel log line and a debugfs line (qca8386/ports, qinq_selfcheck).
++ * Nothing is changed (qinq_selfcheck=1); acting on it is left for later.
++ */
++#define QCA8386_MIB_RX_BROAD		0x00
++#define QCA8386_MIB_RX_MULTI		0x08
++#define QCA8386_MIB_FILTERED		0x50
++#define QCA8386_MIB_RX_UNICAST		0xa8
++#define QCA8386_SC_MIN_FRAMES		20
++
++
++static int qca8386_selfcheck_param_set(const char *val, const struct kernel_param *kp)
++{
++	unsigned int v;
++	int ret;
++
++	ret = kstrtouint(val, 0, &v);
++	if (ret)
++		return ret;
++	/* 2 (act on a fault) is reserved: not implemented. */
++	if (v > 1)
++		return -EINVAL;
++	WRITE_ONCE(qca8386_qinq_selfcheck, v);
++	return 0;
++}
++
++static const struct kernel_param_ops qca8386_selfcheck_ops = {
++	.set = qca8386_selfcheck_param_set,
++	.get = param_get_uint,
++};
++module_param_cb(qinq_selfcheck, &qca8386_selfcheck_ops, &qca8386_qinq_selfcheck, 0644);
++MODULE_PARM_DESC(qinq_selfcheck,
++		 "QinQ self-check after the conduit comes up: 1 log only (default), 0 off; read at the next conduit up");
++
++static int qca8386_mib_read32(struct qca8386_priv *priv, int port, u32 off, u64 *val)
++{
++	u32 lo;
++	int ret;
++
++	ret = qca8386_read(priv, QCA8386_PORT_MIB_COUNTER(port) + off, &lo);
++	if (!ret)
++		*val = lo;
++	return ret;
++}
++
++static struct dsa_port *qca8386_selfcheck_wan(struct qca8386_priv *priv)
++{
++	struct dsa_port *dp;
++
++	dsa_switch_for_each_user_port(dp, priv->ds)
++		if (dp->name && !strcmp(dp->name, "wan"))
++			return dp;
++	return NULL;
++}
++
++static int qca8386_selfcheck_read(struct qca8386_priv *priv,
++				  struct qca8386_selfcheck_sample *s)
++{
++	struct rtnl_link_stats64 st;
++	struct dsa_port *wan;
++	u64 a, b, c, lo, hi;
++	int ret;
++
++	memset(s, 0, sizeof(*s));
++	ret = qca8386_mib_read32(priv, QCA8386_CPU_PORT, QCA8386_MIB_RX_UNICAST, &a);
++	ret = ret ?: qca8386_mib_read32(priv, QCA8386_CPU_PORT, QCA8386_MIB_RX_BROAD, &b);
++	ret = ret ?: qca8386_mib_read32(priv, QCA8386_CPU_PORT, QCA8386_MIB_RX_MULTI, &c);
++	ret = ret ?: qca8386_mib_read32(priv, QCA8386_CPU_PORT, QCA8386_MIB_FILTERED,
++					&s->p0_filtered);
++	if (ret)
++		return ret;
++	s->p0_rx = a + b + c;
++
++	rtnl_lock();
++	wan = qca8386_selfcheck_wan(priv);
++	if (!wan || !wan->user) {
++		rtnl_unlock();
++		return -ENODEV;
++	}
++	ret = qca8386_mib_read32(priv, wan->index, QCA8386_MIB_RX_UNICAST, &a);
++	ret = ret ?: qca8386_mib_read32(priv, wan->index, QCA8386_MIB_RX_BROAD, &b);
++	ret = ret ?: qca8386_mib_read32(priv, wan->index, QCA8386_MIB_RX_MULTI, &c);
++	ret = ret ?: qca8386_mib_read32(priv, wan->index, QCA8386_MIB_RX_GOOD_BYTE, &lo);
++	ret = ret ?: qca8386_mib_read32(priv, wan->index, QCA8386_MIB_RX_GOOD_BYTE + 4, &hi);
++	if (!ret) {
++		dev_get_stats(wan->user, &st);
++		s->nd_packets = st.rx_packets;
++		s->nd_bytes = st.rx_bytes;
++	}
++	rtnl_unlock();
++	if (ret)
++		return ret;
++
++	s->wan_rx = a + b + c;
++	s->wan_bytes = (hi << 32) | lo;
++	return 0;
++}
++
++/* Called from the CPU port receive check each time the FCS check passed:
++ * the first call takes the baseline, a call at or after
++ * QCA8386_CPU_RX_LAST gives the verdict.
++ */
++static void qca8386_qinq_selfcheck_step(struct qca8386_priv *priv, unsigned int t)
++{
++	struct qca8386_selfcheck_sample s, *s0 = &priv->sc0;
++	u64 rx, filt, frames, mib_b, nd_b;
++	const char *tx_v, *rx_v;
++	s64 per_frame_x10 = 0, pf;
++	const char *sign;
++	int ret;
++
++	if (!READ_ONCE(qca8386_qinq_selfcheck))
++		return;
++
++	ret = qca8386_selfcheck_read(priv, &s);
++	if (ret) {
++		snprintf(priv->sc_state, sizeof(priv->sc_state), "read failed (%d)", ret);
++		priv->sc_have0 = false;
++		return;
++	}
++
++	if (!priv->sc_have0) {
++		*s0 = s;
++		priv->sc_have0 = true;
++		priv->sc_t0 = t;
++		snprintf(priv->sc_state, sizeof(priv->sc_state), "counting from %us", t);
++		return;
++	}
++	if (t < QCA8386_CPU_RX_LAST)
++		return;
++
++	rx = s.p0_rx - s0->p0_rx;
++	filt = s.p0_filtered - s0->p0_filtered;
++	frames = s.wan_rx - s0->wan_rx;
++	mib_b = s.wan_bytes - s0->wan_bytes;
++	nd_b = s.nd_bytes - s0->nd_bytes;
++
++	if (rx < QCA8386_SC_MIN_FRAMES)
++		tx_v = "too-few-frames";
++	else if (filt >= QCA8386_SC_MIN_FRAMES && filt * 2 >= rx)
++		tx_v = "tx-filtered";
++	else
++		tx_v = "ok";
++
++	if (frames < QCA8386_SC_MIN_FRAMES) {
++		rx_v = "too-few-frames";
++	} else {
++		per_frame_x10 = div64_s64(((s64)mib_b - (s64)nd_b) * 10, (s64)frames);
++		rx_v = per_frame_x10 < 20 ? "rx-double-tag" :
++		       per_frame_x10 > 80 ? "ok (not all frames reached the netdevice)" : "ok";
++	}
++
++	sign = per_frame_x10 < 0 ? "-" : "";
++	pf = per_frame_x10 < 0 ? -per_frame_x10 : per_frame_x10;
++	snprintf(priv->sc_state, sizeof(priv->sc_state),
++		 "%s/%s %us..%us: p0 rx %llu filtered %llu; wan mib %llu frames %llu B, netdev %llu / %llu B, %s%lld.%lld B/frame (%s)",
++		 tx_v, rx_v, priv->sc_t0, t, rx, filt, frames, mib_b,
++		 s.nd_packets - s0->nd_packets, nd_b, sign, pf / 10, pf % 10,
++		 priv->qinq_on ? "qinq on" : "qinq off");
++	dev_info(priv->dev,
++		 "QinQ self-check (log only) %us..%us: tx %s, rx %s: p0 rx %llu filtered %llu; wan mib %llu frames %llu B, netdev %llu / %llu B, %s%lld.%lld B/frame (%s)\n",
++		 priv->sc_t0, t, tx_v, rx_v, rx, filt, frames, mib_b,
++		 s.nd_packets - s0->nd_packets, nd_b, sign, pf / 10, pf % 10,
++		 priv->qinq_on ? "qinq on" : "qinq off");
++	priv->sc_have0 = false;
++}
++
+ static int qca8386_cpu_rx_read(struct qca8386_priv *priv, u64 *fcs, u64 *good)
+ {
+ 	u32 base = QCA8386_PORT_MIB_COUNTER(QCA8386_CPU_PORT), lo, hi;
+@@ -2170,6 +2370,7 @@ static void qca8386_cpu_rx_check_work(st
+ 	if (priv->cpu_rx_resets)
+ 		dev_info(priv->dev, "CPU port receive: RxFcsErr +0, RxGoodByte +%llu %us after the conduit came up, after SoC PCS adapter reset %u/%u\n",
+ 			 dgood, t, priv->cpu_rx_resets, QCA8386_CPU_RX_RESETS);
++	qca8386_qinq_selfcheck_step(priv, t);
+ 	snprintf(priv->cpu_rx_state, sizeof(priv->cpu_rx_state),
+ 		 "%s at %us: RxFcsErr +0, RxGoodByte +%llu%s",
+ 		 dgood ? "ok" : "no frames from the SoC yet", t, dgood,
+@@ -2197,6 +2398,7 @@ static int qca8386_conduit_event(struct
+ 	priv->cpu_rx_step = 0;
+ 	priv->cpu_rx_resets = 0;
+ 	priv->cpu_rx_t0 = jiffies;
++	priv->sc_have0 = false;
+ 	mod_delayed_work(system_wq, &priv->cpu_rx_work, 0);
+ 
+ 	return NOTIFY_DONE;

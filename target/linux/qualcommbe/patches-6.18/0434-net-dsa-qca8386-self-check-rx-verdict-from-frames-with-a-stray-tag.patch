@@ -1,0 +1,129 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] net: dsa: qca8386: self-check rx verdict from frames with a stray tag
+
+The rx half of the QinQ self-check compared the wan port's RxGoodByte
+with the wan netdevice's rx_bytes. With hardware flows the PPE forwards
+WAN frames that never reach the netdevice, so the frame counts differ
+and the per-frame difference means nothing (seen: 416 MIB frames, 314
+netdevice frames, 153.6 B/frame).
+
+Count the fault directly instead: a frame that still carries a tag after
+the tagger finds no VLAN upper, is marked for another host and dropped by
+IPv4/IPv6 with rx_otherhost_dropped of the wan netdevice. rx-stray-tag
+when at least 20 such drops make a quarter of the netdevice's frames
+(ARP goes without that count). The bytes per frame stay in the line only
+while the MIB and netdevice frame counts agree.
+
+Still log only.
+
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/drivers/net/dsa/qca/qca8386.c
++++ b/drivers/net/dsa/qca/qca8386.c
+@@ -294,6 +294,7 @@ struct qca8386_selfcheck_sample {
+ 	u64 wan_bytes;		/* wan port RxGoodByte (includes the FCS) */
+ 	u64 nd_packets;		/* wan netdevice rx_packets */
+ 	u64 nd_bytes;		/* wan netdevice rx_bytes */
++	u64 nd_otherhost;	/* wan netdevice rx_otherhost_dropped */
+ };
+ 
+ struct qca8386_priv {
+@@ -2095,10 +2096,15 @@ static void qca8386_debugfs_init(struct
+  * +30 s after the conduit came up, past the few Filtered frames of the
+  * boot itself) compare:
+  * - port 0 Filtered against the frames port 0 received from the SoC;
+- * - the wan port's RxGoodByte (on the wire, with FCS) against the wan
+- *   netdevice's rx_bytes (after the tagger, no FCS): 4 bytes per frame
+- *   normally, 0 with an extra 4-byte tag; more than that when frames
+- *   do not reach the netdevice (hardware-forwarded flows, drops).
++ * - frames from the WAN that still carry a tag after the tagger: the
++ *   stack finds no VLAN upper for it, marks the frame for another host
++ *   and IPv4/IPv6 drop it with rx_otherhost_dropped of the wan
++ *   netdevice, against that netdevice's rx_packets. ARP is dropped
++ *   without that count, so a quarter of the frames is the mark. The
++ *   wan port's RxGoodByte (on the wire, with FCS) against the
++ *   netdevice's rx_bytes (4 bytes per frame normally, 0 with an extra
++ *   tag) is only shown while every frame reaches the netdevice: frames
++ *   forwarded by hardware flows never do.
+  * One kernel log line and a debugfs line (qca8386/ports, qinq_selfcheck).
+  * Nothing is changed (qinq_selfcheck=1); acting on it is left for later.
+  */
+@@ -2186,6 +2192,7 @@ static int qca8386_selfcheck_read(struct
+ 		dev_get_stats(wan->user, &st);
+ 		s->nd_packets = st.rx_packets;
+ 		s->nd_bytes = st.rx_bytes;
++		s->nd_otherhost = st.rx_otherhost_dropped;
+ 	}
+ 	rtnl_unlock();
+ 	if (ret)
+@@ -2203,10 +2210,10 @@ static int qca8386_selfcheck_read(struct
+ static void qca8386_qinq_selfcheck_step(struct qca8386_priv *priv, unsigned int t)
+ {
+ 	struct qca8386_selfcheck_sample s, *s0 = &priv->sc0;
+-	u64 rx, filt, frames, mib_b, nd_b;
++	u64 rx, filt, frames, mib_b, nd_b, nd_f, oh;
+ 	const char *tx_v, *rx_v;
+-	s64 per_frame_x10 = 0, pf;
+-	const char *sign;
++	s64 per_frame_x10, pf;
++	char bytes[48];
+ 	int ret;
+ 
+ 	if (!READ_ONCE(qca8386_qinq_selfcheck))
+@@ -2234,6 +2241,8 @@ static void qca8386_qinq_selfcheck_step(
+ 	frames = s.wan_rx - s0->wan_rx;
+ 	mib_b = s.wan_bytes - s0->wan_bytes;
+ 	nd_b = s.nd_bytes - s0->nd_bytes;
++	nd_f = s.nd_packets - s0->nd_packets;
++	oh = s.nd_otherhost - s0->nd_otherhost;
+ 
+ 	if (rx < QCA8386_SC_MIN_FRAMES)
+ 		tx_v = "too-few-frames";
+@@ -2242,26 +2251,33 @@ static void qca8386_qinq_selfcheck_step(
+ 	else
+ 		tx_v = "ok";
+ 
+-	if (frames < QCA8386_SC_MIN_FRAMES) {
++	if (nd_f < QCA8386_SC_MIN_FRAMES)
+ 		rx_v = "too-few-frames";
+-	} else {
++	else if (oh >= QCA8386_SC_MIN_FRAMES && oh * 4 >= nd_f)
++		rx_v = "rx-stray-tag";
++	else
++		rx_v = "ok";
++
++	/* Bytes per frame only when the frame counts agree (no hardware
++	 * flow took frames past the netdevice).
++	 */
++	if (frames >= QCA8386_SC_MIN_FRAMES && frames <= nd_f + 2 && nd_f <= frames + 2) {
+ 		per_frame_x10 = div64_s64(((s64)mib_b - (s64)nd_b) * 10, (s64)frames);
+-		rx_v = per_frame_x10 < 20 ? "rx-double-tag" :
+-		       per_frame_x10 > 80 ? "ok (not all frames reached the netdevice)" : "ok";
++		pf = per_frame_x10 < 0 ? -per_frame_x10 : per_frame_x10;
++		snprintf(bytes, sizeof(bytes), "%s%lld.%lld B/frame",
++			 per_frame_x10 < 0 ? "-" : "", pf / 10, pf % 10);
++	} else {
++		strscpy(bytes, "bytes n/a", sizeof(bytes));
+ 	}
+ 
+-	sign = per_frame_x10 < 0 ? "-" : "";
+-	pf = per_frame_x10 < 0 ? -per_frame_x10 : per_frame_x10;
+ 	snprintf(priv->sc_state, sizeof(priv->sc_state),
+-		 "%s/%s %us..%us: p0 rx %llu filtered %llu; wan mib %llu frames %llu B, netdev %llu / %llu B, %s%lld.%lld B/frame (%s)",
+-		 tx_v, rx_v, priv->sc_t0, t, rx, filt, frames, mib_b,
+-		 s.nd_packets - s0->nd_packets, nd_b, sign, pf / 10, pf % 10,
+-		 priv->qinq_on ? "qinq on" : "qinq off");
++		 "%s/%s %us..%us: p0 rx %llu filtered %llu; wan netdev %llu frames, stray-tag drops %llu; mib %llu frames %llu B, netdev %llu B, %s (%s)",
++		 tx_v, rx_v, priv->sc_t0, t, rx, filt, nd_f, oh, frames, mib_b,
++		 nd_b, bytes, priv->qinq_on ? "qinq on" : "qinq off");
+ 	dev_info(priv->dev,
+-		 "QinQ self-check (log only) %us..%us: tx %s, rx %s: p0 rx %llu filtered %llu; wan mib %llu frames %llu B, netdev %llu / %llu B, %s%lld.%lld B/frame (%s)\n",
+-		 priv->sc_t0, t, tx_v, rx_v, rx, filt, frames, mib_b,
+-		 s.nd_packets - s0->nd_packets, nd_b, sign, pf / 10, pf % 10,
+-		 priv->qinq_on ? "qinq on" : "qinq off");
++		 "QinQ self-check (log only) %us..%us: tx %s, rx %s: p0 rx %llu filtered %llu; wan netdev %llu frames, stray-tag drops %llu; mib %llu frames %llu B, netdev %llu B, %s (%s)\n",
++		 priv->sc_t0, t, tx_v, rx_v, rx, filt, nd_f, oh, frames, mib_b,
++		 nd_b, bytes, priv->qinq_on ? "qinq on" : "qinq off");
+ 	priv->sc_have0 = false;
+ }
+ 

@@ -1,0 +1,758 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] net: ethernet: qualcomm: ppe: offload LAN to a tagged WAN behind tag_8021q
+
+A VLAN upper of a DSA user port (wan.10 on the Xiaomi BE6500, behind a
+tag_8021q conduit, switch in QinQ mode) needs two tags on the conduit:
+the port's standalone VID outside, the VLAN inside. The nexthop has an
+S-tag and a C-tag insert, but the conduit is a C-VLAN egress port with
+the reset egress S-TPID 0x88a8, so only one tag could be emitted, and
+the flows were left to software.
+
+Add qcom_ppe.wan_vlan_offload (default 0, nothing changes). With 1,
+LAN -> wan.N flows (IPv4) go to hardware: the egress S-TPID becomes
+0x8100, the conduit port an S-VLAN egress port, wan.N gets an egress L3
+interface with its MAC, and the nexthop inserts the standalone VID as
+the S-tag and N as the C-tag. The reply direction stays in software
+(the parser would need the QinQ core role on the port). One wan.N:
+further VLAN uppers, IPv6 towards wan.N and PPPoE are declined and
+counted. Bit 2 (value 5) makes the other DSA egress flows insert their
+tag as an S-tag instead of a C-tag (the same bytes), for comparison if
+C inserts misbehave on the S-VLAN port. Writing the parameter flushes
+the hardware flows and reprograms the tables under rtnl; 0 restores
+the saved registers. The registers are put back if the EDMA port reset
+them on a quick conduit down/up.
+
+debugfs ppe/wan_vlan shows the state, the wan.N and the registers;
+ppe/offload_declines gains dsa_vlan_extra, dsa_vlan_ipv6, pppoe,
+dnat_foreign and wan_vlan_programmed.
+
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_offload.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_offload.c
+@@ -212,6 +212,15 @@
+ static atomic64_t ppe_offload_decl_hairpin;
+ static atomic64_t ppe_offload_decl_dsa_vlan_in;
+ static atomic64_t ppe_offload_decl_dsa_vlan_out;
++/* wan_vlan_offload (ppe_vlan.c): a second wan.N, IPv6 towards wan.N;
++ * PPPoE push; DNAT to an address not on the ingress (also the reply
++ * direction of a PPPoE WAN); flows programmed towards wan.N.
++ */
++static atomic64_t ppe_offload_decl_dsa_vlan_extra;
++static atomic64_t ppe_offload_decl_dsa_vlan_ipv6;
++static atomic64_t ppe_offload_decl_pppoe;
++static atomic64_t ppe_offload_decl_dnat_foreign;
++static atomic64_t ppe_offload_wan_vlan_programmed;
+ 
+ /* Total number of hardware-addressable flow-table slots, derived from
+  * the width of the index field hardware reports a HASH-mode add's
+@@ -636,7 +645,8 @@ struct ppe_offload_egress {
+  * Return: 0 with @egress filled in, a negative error code to decline.
+  */
+ static int ppe_offload_dsa_egress(struct net_device *odev, struct dsa_port *dp,
+-				  bool vlan_push_seen, struct ppe_offload_egress *egress)
++				  bool vlan_push_seen, u16 wan_vid, u16 wan_svid,
++				  struct ppe_offload_egress *egress)
+ {
+ 	const struct dsa_device_ops *tag_ops = dp->cpu_dp->tag_ops;
+ 	struct edma_port_priv *port_priv;
+@@ -647,7 +657,8 @@ static int ppe_offload_dsa_egress(struct
+ 	bool vlan_aware = false;
+ 	u8 parser_state;
+ 
+-	if (vlan_push_seen)
++	/* wan_vid: the wan.N of wan_vlan_offload, checked by the caller. */
++	if (vlan_push_seen && !wan_vid)
+ 		return ppe_offload_decline("odev=%s vlan push on a dsa port unsupported",
+ 					    netdev_name(odev));
+ 
+@@ -689,6 +700,21 @@ static int ppe_offload_dsa_egress(struct
+ 		if (parser_state != EDMA_PARSER_DSA_8021Q)
+ 			return ppe_offload_decline("odev=%s conduit parser state %u, not tag_8021q",
+ 						    netdev_name(odev), parser_state);
++		if (wan_vid) {
++			/* wan.N: the port's standalone VID as the S-tag (the
++			 * conduit is an S-VLAN egress port with S-TPID 0x8100,
++			 * ppe_vlan.c), N as the C-tag. The switch takes the
++			 * S-tag off on the WAN.
++			 */
++			if (bridge || wan_svid != dsa_tag_8021q_standalone_vid(dp))
++				return ppe_offload_decline("odev=%s wan.%u: port not standalone",
++							    netdev_name(odev), wan_vid);
++			egress->stag = true;
++			egress->svid = wan_svid;
++			egress->ctag = true;
++			egress->cvid = wan_vid;
++			break;
++		}
+ 		egress->ctag = true;
+ 		if (bridge) {
+ 			/* The port left its bridge between the two reads. */
+@@ -699,6 +725,13 @@ static int ppe_offload_dsa_egress(struct
+ 		} else {
+ 			egress->cvid = dsa_tag_8021q_standalone_vid(dp);
+ 		}
++		/* wan_vlan_offload bit 2: the same tag as an S insert. */
++		if (ppe_vlan_wan_opts() & PPE_WAN_VLAN_S_ALL) {
++			egress->stag = true;
++			egress->svid = egress->cvid;
++			egress->ctag = false;
++			egress->cvid = 0;
++		}
+ 		break;
+ 	case DSA_TAG_PROTO_RTL8_4:
+ 		if (parser_state != EDMA_PARSER_DSA_RTL8_4)
+@@ -1048,6 +1081,9 @@ static int ppe_offload_flow_replace(stru
+ 	unsigned int vlan_pops = 0;
+ 	u16 ingress_vlan_vid = 0;
+ 	u16 vlan_push_vid = 0;
++	u16 wan_vlan_vid = 0, wan_vlan_svid = 0;
++	u32 wan_vlan_l3_if = 0;
++	u8 wan_vlan_mac[ETH_ALEN];
+ 	unsigned int pmtu;
+ 	bool snat = false;
+ 	u8 ip_proto;
+@@ -1402,6 +1438,10 @@ static int ppe_offload_flow_replace(stru
+ 			vlan_push_seen = true;
+ 			vlan_push_vid = act->vlan.vid;
+ 			break;
++		case FLOW_ACTION_PPPOE_PUSH:
++			atomic64_inc(&ppe_offload_decl_pppoe);
++			return ppe_offload_decline("pppoe push unsupported (session %u)",
++						    act->pppoe.sid);
+ 		case FLOW_ACTION_VLAN_POP:
+ 			/* The parser has already classified past the ingress
+ 			 * tag and routed egress rebuilds L2 from the nexthop, so
+@@ -1425,10 +1465,28 @@ static int ppe_offload_flow_replace(stru
+ 	 */
+ 	if ((vlan_push_seen || is_vlan_dev(odev)) &&
+ 	    dsa_user_dev_check(is_vlan_dev(odev) ? vlan_dev_real_dev(odev) : odev)) {
+-		atomic64_inc(&ppe_offload_decl_dsa_vlan_out);
+-		return ppe_offload_decline("odev=%s vlan %u on a dsa user port (tagged wan), software path",
+-					    netdev_name(odev), vlan_push_seen ? vlan_push_vid :
+-					    vlan_dev_vlan_id(odev));
++		struct net_device *udev = is_vlan_dev(odev) ? vlan_dev_real_dev(odev) : odev;
++		u16 vid = vlan_push_seen ? vlan_push_vid : vlan_dev_vlan_id(odev);
++
++		/* qcom_ppe.wan_vlan_offload (ppe_vlan.c): one wan.N, IPv4. */
++		if (ipv6 && (ppe_vlan_wan_opts() & PPE_WAN_VLAN_A)) {
++			atomic64_inc(&ppe_offload_decl_dsa_vlan_ipv6);
++			return ppe_offload_decline("odev=%s vlan %u: ipv6 towards a tagged wan not offloaded",
++						    netdev_name(odev), vid);
++		}
++		ret = ppe_vlan_wan_vlan_get(udev, vid, &wan_vlan_l3_if, wan_vlan_mac,
++					    &wan_vlan_svid);
++		if (ret == -EXFULL) {
++			atomic64_inc(&ppe_offload_decl_dsa_vlan_extra);
++			return ppe_offload_decline("odev=%s vlan %u: only one tagged wan is offloaded",
++						    netdev_name(odev), vid);
++		}
++		if (ret) {
++			atomic64_inc(&ppe_offload_decl_dsa_vlan_out);
++			return ppe_offload_decline("odev=%s vlan %u on a dsa user port (tagged wan), software path",
++						    netdev_name(odev), vid);
++		}
++		wan_vlan_vid = vid;
+ 	}
+ #endif
+ 
+@@ -1511,7 +1569,8 @@ static int ppe_offload_flow_replace(stru
+ 		struct dsa_port *dp = dsa_port_from_netdev(odev);
+ 
+ 		if (!IS_ERR(dp)) {
+-			ret = ppe_offload_dsa_egress(odev, dp, vlan_push_seen, &egress);
++			ret = ppe_offload_dsa_egress(odev, dp, vlan_push_seen, wan_vlan_vid,
++						     wan_vlan_svid, &egress);
+ 			if (ret)
+ 				return ret;
+ 		}
+@@ -1548,9 +1607,11 @@ static int ppe_offload_flow_replace(stru
+ 	} else if (new_src != match_src && new_dst == match_dst && l4.dest == match_dport) {
+ 		snat = true;
+ 	} else if (new_dst != match_dst && new_src == match_src && l4.source == match_sport) {
+-		if (!dst_on_ingress)
++		if (!dst_on_ingress) {
++			atomic64_inc(&ppe_offload_decl_dnat_foreign);
+ 			return ppe_offload_decline("dnat of %pI4, not an address of ingress %d",
+ 						    &match_dst, meta.key->ingress_ifindex);
++		}
+ 		snat = false;
+ 	} else {
+ 		return ppe_offload_decline("not single-ended nat (%pI4:%u>%pI4:%u %pI4:%u>%pI4:%u)",
+@@ -1582,10 +1643,15 @@ static int ppe_offload_flow_replace(stru
+ 	 * the source MAC, is the one of the user port's PVID: the wan and
+ 	 * br-lan can have different MACs (be6500-hwoffload).
+ 	 */
+-	if (egress.dsa && ppe_offload_conduit_8021q(egress.dev) &&
+-	    ppe_vlan_l3_if_get(odev, &egress_l3_if, egress_mac))
++	if (wan_vlan_vid) {
++		/* wan.N's own egress L3 interface and MAC (ppe_vlan.c). */
++		egress_l3_if = wan_vlan_l3_if;
++		ether_addr_copy(egress_mac, wan_vlan_mac);
++	} else if (egress.dsa && ppe_offload_conduit_8021q(egress.dev) &&
++		   ppe_vlan_l3_if_get(odev, &egress_l3_if, egress_mac)) {
+ 		return ppe_offload_decline("odev=%s behind a tag_8021q conduit has no vlan_xlt L3 interface",
+ 					    netdev_name(odev));
++	}
+ 
+ 	if (!ether_addr_equal(eth.bytes + ETH_ALEN, egress_mac))
+ 		return ppe_offload_decline("eth mangle src %pM != egress %s mac %pM",
+@@ -1822,6 +1888,8 @@ static int ppe_offload_flow_replace(stru
+ 	entry->lastused = jiffies;
+ 	entry->last_seen = jiffies;
+ 	ppe_offload_flow_own(priv, entry);
++	if (wan_vlan_vid)
++		atomic64_inc(&ppe_offload_wan_vlan_programmed);
+ 
+ 	/* An unbridged port has no FDB to move the client with. */
+ 	if (egress.dsa_fixed && egress.bridge_ifindex) {
+@@ -3308,6 +3376,12 @@ static int ppe_offload_dbg_declines_show
+ 	seq_printf(seq, "hairpin %lld\n", atomic64_read(&ppe_offload_decl_hairpin));
+ 	seq_printf(seq, "dsa_vlan_ingress %lld\n", atomic64_read(&ppe_offload_decl_dsa_vlan_in));
+ 	seq_printf(seq, "dsa_vlan_egress %lld\n", atomic64_read(&ppe_offload_decl_dsa_vlan_out));
++	seq_printf(seq, "dsa_vlan_extra %lld\n", atomic64_read(&ppe_offload_decl_dsa_vlan_extra));
++	seq_printf(seq, "dsa_vlan_ipv6 %lld\n", atomic64_read(&ppe_offload_decl_dsa_vlan_ipv6));
++	seq_printf(seq, "pppoe %lld\n", atomic64_read(&ppe_offload_decl_pppoe));
++	seq_printf(seq, "dnat_foreign %lld\n", atomic64_read(&ppe_offload_decl_dnat_foreign));
++	seq_printf(seq, "wan_vlan_programmed %lld (not a decline: flows towards wan.N added)\n",
++		   atomic64_read(&ppe_offload_wan_vlan_programmed));
+ 
+ 	return 0;
+ }
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_vlan.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_vlan.c
+@@ -37,6 +37,24 @@
+  * engine declines the flows (software path): a VLAN-aware bridge on a
+  * user port, more distinct PVIDs than PPE_VLAN_MAX_MAPS, a conduit with
+  * another tagger.
++ *
++ * qcom_ppe.wan_vlan_offload (phase A of a tagged WAN, wan.N on a
++ * standalone user port, in hardware): with bit 0 the flow engine may
++ * send LAN -> wan.N flows out of the conduit with two tag inserts, the
++ * port's standalone VID as the S-tag and N as the C-tag, which the
++ * switch (QinQ mode) turns into a frame with tag N on the WAN. For that
++ * the egress S-TPID becomes 0x8100 and the conduit port an S-VLAN egress
++ * port (a C-VLAN port does not emit the S insert), and wan.N gets an
++ * egress L3 interface (PPE_VLAN_WAN_L3_IF) with its MAC; its ingress
++ * entry stays inert (no VSI points at it: wan.N -> LAN stays in
++ * software). One wan.N only: the first VLAN upper (lowest switch port,
++ * then lowest VID) of a standalone user port; others are declined.
++ * Bit 2 makes every other DSA egress insert its tag_8021q VID as the
++ * S-tag instead of the C-tag (the same bytes with S-TPID 0x8100), to
++ * compare should C inserts on the S-VLAN port misbehave. Written values
++ * are saved and restored like the rest; a write of the parameter
++ * removes the tables (flushing the hardware flows) and installs them
++ * again.
+  */
+ 
+ #include <linux/bitfield.h>
+@@ -211,6 +229,12 @@ int ppe_vlan_l3_vsi_set(struct ppe_devic
+  * rule.
+  */
+ #define PPE_VLAN_SAVED_PER_MAP	8
++/* wan_vlan_offload: IN_L3_IF and EG_L3_IF of wan.N, EG_VLAN_TPID,
++ * PORT_EG_VLAN of the conduit port.
++ */
++#define PPE_VLAN_SAVED_WAN	4
++#define PPE_VLAN_WAN_L3_IF	(PPE_VLAN_L3_IF_BASE + PPE_VLAN_MAX_MAPS)
++#define PPE_WAN_VLAN_VALID	(PPE_WAN_VLAN_A | PPE_WAN_VLAN_S_ALL)
+ #define PPE_VLAN_MAX_WORDS	4
+ /* Let a burst of netdevice events (bridge setup, network restart)
+  * settle before the tables are looked at.
+@@ -227,6 +251,18 @@ struct ppe_vlan_map {
+ 	char name[IFNAMSIZ];
+ };
+ 
++/* The wan.N of wan_vlan_offload. */
++struct ppe_vlan_wan {
++	bool valid;
++	u16 vid;
++	u16 svid;
++	u8 mac[ETH_ALEN];
++	int port_ifindex;
++	char port[IFNAMSIZ];
++	char name[IFNAMSIZ];
++	unsigned int others;
++};
++
+ struct ppe_vlan_saved {
+ 	u32 addr;
+ 	u32 words;
+@@ -242,7 +278,13 @@ static struct {
+ 	int n_maps;
+ 	struct ppe_vlan_map maps[PPE_VLAN_MAX_MAPS];
+ 	int n_saved;
+-	struct ppe_vlan_saved saved[PPE_VLAN_MAX_MAPS * PPE_VLAN_SAVED_PER_MAP];
++	struct ppe_vlan_saved saved[PPE_VLAN_MAX_MAPS * PPE_VLAN_SAVED_PER_MAP +
++				   PPE_VLAN_SAVED_WAN];
++	/* wan_vlan_offload as applied with the tables, and its wan.N. */
++	unsigned int wan_opts;
++	struct ppe_vlan_wan wan;
++	u32 wan_eg_tpid, wan_port_eg;
++	unsigned int wan_reasserts;
+ 	/* Why the tables are not in place, for debugfs. */
+ 	const char *reason;
+ 	unsigned int changes;
+@@ -257,6 +299,14 @@ static struct {
+ static DEFINE_MUTEX(ppe_vlan_lock);
+ static DEFINE_SPINLOCK(ppe_vlan_map_lock);
+ 
++/* qcom_ppe.wan_vlan_offload as requested (applied: ppe_vlan.wan_opts). */
++static unsigned int ppe_wan_vlan_param;
++
++static unsigned int ppe_vlan_wan_want(void)
++{
++	return ppe_flow_offload ? READ_ONCE(ppe_wan_vlan_param) : 0;
++}
++
+ static int ppe_vlan_save(u32 addr, u32 words)
+ {
+ 	struct ppe_vlan_saved *s;
+@@ -372,6 +422,47 @@ static int ppe_vlan_collect(struct net_d
+ 	return n ? n : -ENOENT;
+ }
+ 
++/* The wan.N for wan_vlan_offload: an 802.1Q upper of a standalone user
++ * port; the first by switch port index, then VID. Called with rtnl.
++ */
++static void ppe_vlan_collect_wan(struct net_device *conduit, struct ppe_vlan_wan *wan)
++{
++	struct dsa_port *cpu_dp = conduit->dsa_ptr, *dp, *best_dp = NULL;
++	struct net_device *upper;
++	struct list_head *iter;
++	u16 vid;
++
++	memset(wan, 0, sizeof(*wan));
++	dsa_tree_for_each_user_port(dp, cpu_dp->dst) {
++		if (dp->cpu_dp != cpu_dp || !dp->user || dsa_port_bridge_dev_get(dp))
++			continue;
++
++		netdev_for_each_upper_dev_rcu(dp->user, upper, iter) {
++			if (!is_vlan_dev(upper) ||
++			    vlan_dev_vlan_proto(upper) != htons(ETH_P_8021Q))
++				continue;
++			vid = vlan_dev_vlan_id(upper);
++			if (!vid)
++				continue;
++			if (wan->valid && (dp->index > best_dp->index ||
++					   (dp->index == best_dp->index && vid > wan->vid))) {
++				wan->others++;
++				continue;
++			}
++			if (wan->valid)
++				wan->others++;
++			best_dp = dp;
++			wan->valid = true;
++			wan->vid = vid;
++			wan->svid = dsa_tag_8021q_standalone_vid(dp);
++			wan->port_ifindex = dp->user->ifindex;
++			ether_addr_copy(wan->mac, upper->dev_addr);
++			strscpy(wan->port, dp->user->name, IFNAMSIZ);
++			strscpy(wan->name, upper->name, IFNAMSIZ);
++		}
++	}
++}
++
+ static int ppe_vlan_write_map(const struct ppe_vlan_map *m)
+ {
+ 	struct ppe_device *ppe_dev = ppe_vlan.ppe_dev;
+@@ -469,12 +560,86 @@ static void ppe_vlan_remove(void)
+ 	ret = ppe_vlan_restore();
+ 	ret |= ppe_vlan_rebind_port();
+ 	ppe_vlan.n_maps = 0;
++	ppe_vlan.wan_opts = 0;
++	memset(&ppe_vlan.wan, 0, sizeof(ppe_vlan.wan));
+ 	pr_info("qcom_ppe: vlan_xlt: tables removed (%u hardware flows flushed)%s\n",
+ 		flushed, ret ? ", restore errors" : "");
+ }
+ 
++/* Phase A of wan_vlan_offload, after the maps: wan.N's L3 interface,
++ * egress S-TPID 0x8100, the conduit port an S-VLAN egress port.
++ */
++static int ppe_vlan_write_wan(void)
++{
++	struct ppe_device *ppe_dev = ppe_vlan.ppe_dev;
++	struct ppe_l3_if_eg_entry eg = {};
++	struct ppe_l3_if_in_entry in = {};
++	u32 addr;
++	int ret;
++
++	if (ppe_vlan.wan.valid) {
++		/* Inert on ingress (no VSI, no MY_MAC, routing off); the MTU
++		 * fields as for the maps.
++		 */
++		in.mru = ETH_DATA_LEN;
++		in.mtu = ETH_DATA_LEN;
++		in.mru_ipv6 = ETH_DATA_LEN;
++		in.mtu_ipv6 = ETH_DATA_LEN;
++		in.ttl_exceed_cmd = PPE_L3_IF_ACTION_REDIRECT_TO_CPU;
++		in.ttl_exceed_de_acce = true;
++		ret = ppe_l3_if_in_entry_set(ppe_dev, PPE_VLAN_WAN_L3_IF, &in);
++		if (ret)
++			return ret;
++		ether_addr_copy(eg.mac_addr, ppe_vlan.wan.mac);
++		ret = ppe_l3_if_eg_entry_set(ppe_dev, PPE_VLAN_WAN_L3_IF, &eg);
++		if (ret)
++			return ret;
++	}
++
++	ret = regmap_update_bits(ppe_dev->regmap, PPE_EG_VLAN_TPID_ADDR,
++				 PPE_EG_VLAN_TPID_STPID,
++				 FIELD_PREP(PPE_EG_VLAN_TPID_STPID, ETH_P_8021Q));
++	ret = ret ?: regmap_read(ppe_dev->regmap, PPE_EG_VLAN_TPID_ADDR,
++				 &ppe_vlan.wan_eg_tpid);
++	if (ret)
++		return ret;
++
++	addr = PPE_PORT_EG_VLAN_TBL_ADDR + ppe_vlan.port * PPE_PORT_EG_VLAN_TBL_INC;
++	ret = regmap_update_bits(ppe_dev->regmap, addr, PPE_PORT_EG_VLAN_TBL_VLAN_TYPE,
++				 PPE_PORT_EG_VLAN_TBL_VLAN_TYPE);
++	return ret ?: regmap_read(ppe_dev->regmap, addr, &ppe_vlan.wan_port_eg);
++}
++
++/* The EDMA port writes the egress TPIDs and the conduit's egress VLAN
++ * type back to their reset values when it opens (edma_port.c, parser
++ * setup). A quick down/up is not seen as a change by the reconcile:
++ * put phase A back if it went.
++ */
++static void ppe_vlan_wan_assert(void)
++{
++	struct regmap *regmap = ppe_vlan.ppe_dev->regmap;
++	u32 tpid, eg, addr;
++
++	if (!(ppe_vlan.wan_opts & PPE_WAN_VLAN_A))
++		return;
++
++	addr = PPE_PORT_EG_VLAN_TBL_ADDR + ppe_vlan.port * PPE_PORT_EG_VLAN_TBL_INC;
++	if (regmap_read(regmap, PPE_EG_VLAN_TPID_ADDR, &tpid) ||
++	    regmap_read(regmap, addr, &eg))
++		return;
++	if (tpid == ppe_vlan.wan_eg_tpid && eg == ppe_vlan.wan_port_eg)
++		return;
++
++	ppe_offload_flush_all(ppe_vlan.ppe_dev);
++	regmap_write(regmap, PPE_EG_VLAN_TPID_ADDR, ppe_vlan.wan_eg_tpid);
++	regmap_write(regmap, addr, ppe_vlan.wan_port_eg);
++	ppe_vlan.wan_reasserts++;
++	pr_info("qcom_ppe: wan_vlan_offload: egress TPID %#010x / port %u egress VLAN %#x found reset, written again\n",
++		tpid, ppe_vlan.port, eg);
++}
++
+ static int ppe_vlan_install(struct net_device *conduit, const struct ppe_vlan_map *maps,
+-			    int n)
++			    int n, unsigned int wan_opts, const struct ppe_vlan_wan *wan)
+ {
+ 	struct edma_port_priv *port_priv = netdev_priv(conduit);
+ 	const struct ppe_vlan_map *m;
+@@ -485,6 +650,10 @@ static int ppe_vlan_install(struct net_d
+ 	strscpy(ppe_vlan.conduit, conduit->name, IFNAMSIZ);
+ 	memcpy(ppe_vlan.maps, maps, n * sizeof(*maps));
+ 	ppe_vlan.n_maps = n;
++	ppe_vlan.wan_opts = wan_opts;
++	memcpy(&ppe_vlan.wan, wan, sizeof(*wan));
++	if (!(wan_opts & PPE_WAN_VLAN_A))
++		memset(&ppe_vlan.wan, 0, sizeof(ppe_vlan.wan));
+ 
+ 	/* Save everything first, in the order it is written below; not
+ 	 * L3_VP_PORT, see ppe_vlan_rebind_port().
+@@ -505,19 +674,36 @@ static int ppe_vlan_install(struct net_d
+ 		ret = ret ?: ppe_vlan_save(PPE_XLT_RULE_TBL_ADDR + m->rule * PPE_XLT_RULE_TBL_INC,
+ 					   PPE_XLT_RULE_TBL_WORDS);
+ 	}
++	if (!ret && ppe_vlan.wan.valid) {
++		ret = ppe_vlan_save(PPE_IN_L3_IF_TBL_ADDR + PPE_VLAN_WAN_L3_IF * PPE_IN_L3_IF_TBL_INC,
++				    PPE_IN_L3_IF_TBL_WORDS);
++		ret = ret ?: ppe_vlan_save(PPE_EG_L3_IF_TBL_ADDR +
++					   PPE_VLAN_WAN_L3_IF * PPE_EG_L3_IF_TBL_INC, 3);
++	}
++	if (!ret && (wan_opts & PPE_WAN_VLAN_A)) {
++		ret = ppe_vlan_save(PPE_EG_VLAN_TPID_ADDR, 1);
++		ret = ret ?: ppe_vlan_save(PPE_PORT_EG_VLAN_TBL_ADDR +
++					   ppe_vlan.port * PPE_PORT_EG_VLAN_TBL_INC, 1);
++	}
+ 	if (ret) {
+ 		ppe_vlan.n_saved = 0;
+ 		ppe_vlan.n_maps = 0;
++		ppe_vlan.wan_opts = 0;
++		memset(&ppe_vlan.wan, 0, sizeof(ppe_vlan.wan));
+ 		return ret;
+ 	}
+ 
+ 	ret = ppe_l3_if_port_bind(ppe_vlan.ppe_dev, ppe_vlan.port, 0, false);
+ 	for (i = 0; !ret && i < n; i++)
+ 		ret = ppe_vlan_write_map(&ppe_vlan.maps[i]);
++	if (!ret && (wan_opts & PPE_WAN_VLAN_A))
++		ret = ppe_vlan_write_wan();
+ 	if (ret) {
+ 		ppe_vlan_restore();
+ 		ppe_vlan_rebind_port();
+ 		ppe_vlan.n_maps = 0;
++		ppe_vlan.wan_opts = 0;
++		memset(&ppe_vlan.wan, 0, sizeof(ppe_vlan.wan));
+ 		return ret;
+ 	}
+ 
+@@ -531,6 +717,12 @@ static int ppe_vlan_install(struct net_d
+ 			ppe_vlan.conduit, ppe_vlan.port, m->vid, m->name, m->vsi, m->l3_if,
+ 			m->rule, ppe_vlan.route ? "" : ", routing off");
+ 	}
++	if (wan_opts)
++		pr_info("qcom_ppe: wan_vlan_offload %#x: egress S-TPID 0x8100, port %u S-VLAN egress; %s -> L3_IF %u%s\n",
++			wan_opts, ppe_vlan.port,
++			ppe_vlan.wan.valid ? ppe_vlan.wan.name : "no wan.N",
++			PPE_VLAN_WAN_L3_IF,
++			ppe_vlan.wan.others ? ", further VLAN uppers declined" : "");
+ 
+ 	return 0;
+ }
+@@ -541,10 +733,14 @@ static int ppe_vlan_install(struct net_d
+ static void ppe_vlan_reconcile(void)
+ {
+ 	struct ppe_vlan_map want[PPE_VLAN_MAX_MAPS] = {};
++	unsigned int want_opts = ppe_vlan_wan_want();
++	struct ppe_vlan_wan want_wan;
+ 	struct net_device *conduit;
+ 	const char *reason = NULL;
+ 	int n, ret;
+ 
++	memset(&want_wan, 0, sizeof(want_wan));
++
+ 	conduit = ppe_vlan_find_conduit();
+ 	if (!conduit) {
+ 		reason = "no EDMA conduit with the vsc73xx-8021q tagger";
+@@ -560,6 +756,11 @@ static void ppe_vlan_reconcile(void)
+ 		n = ppe_vlan_collect(conduit, want, &reason);
+ 		if (n < 0)
+ 			n = 0;
++		if (n && (want_opts & PPE_WAN_VLAN_A)) {
++			rcu_read_lock();
++			ppe_vlan_collect_wan(conduit, &want_wan);
++			rcu_read_unlock();
++		}
+ 	}
+ 
+ 	/* Nothing changed: same conduit, PVIDs, names and MACs. The EDMA
+@@ -568,8 +769,11 @@ static void ppe_vlan_reconcile(void)
+ 	 */
+ 	if (ppe_vlan.applied && n == ppe_vlan.n_maps && conduit &&
+ 	    !strcmp(conduit->name, ppe_vlan.conduit) &&
+-	    !memcmp(want, ppe_vlan.maps, n * sizeof(*want))) {
++	    !memcmp(want, ppe_vlan.maps, n * sizeof(*want)) &&
++	    want_opts == ppe_vlan.wan_opts &&
++	    !memcmp(&want_wan, &ppe_vlan.wan, sizeof(want_wan))) {
+ 		ppe_l3_if_port_bind(ppe_vlan.ppe_dev, ppe_vlan.port, 0, false);
++		ppe_vlan_wan_assert();
+ 		return;
+ 	}
+ 	if (!ppe_vlan.applied && !n) {
+@@ -586,7 +790,7 @@ static void ppe_vlan_reconcile(void)
+ 		return;
+ 	}
+ 
+-	ret = ppe_vlan_install(conduit, want, n);
++	ret = ppe_vlan_install(conduit, want, n, want_opts, &want_wan);
+ 	if (ret) {
+ 		ppe_vlan.reason = "programming the tables failed";
+ 		pr_warn("qcom_ppe: vlan_xlt: programming the tables failed: %d\n", ret);
+@@ -597,6 +801,10 @@ static void ppe_vlan_reconcile(void)
+ 
+ static bool ppe_vlan_dev_relevant(struct net_device *dev)
+ {
++	/* A VLAN upper of a user port: the wan.N of wan_vlan_offload. */
++	if (is_vlan_dev(dev))
++		dev = vlan_dev_real_dev(dev);
++
+ 	return netif_is_bridge_master(dev) || edma_port_is_edma_netdev(dev) ||
+ 	       !IS_ERR(dsa_port_from_netdev(dev));
+ }
+@@ -706,6 +914,94 @@ int ppe_vlan_l3_if_get(const struct net_
+ #endif
+ }
+ 
++/**
++ * ppe_vlan_wan_opts() - wan_vlan_offload bits in effect.
++ *
++ * Callable under RCU.
++ *
++ * Return: the bits applied with the tables, 0 while they are not in place.
++ */
++unsigned int ppe_vlan_wan_opts(void)
++{
++	unsigned int opts;
++
++	spin_lock_bh(&ppe_vlan_map_lock);
++	opts = ppe_vlan.applied ? ppe_vlan.wan_opts : 0;
++	spin_unlock_bh(&ppe_vlan_map_lock);
++
++	return opts;
++}
++
++/**
++ * ppe_vlan_wan_vlan_get() - Egress of wan.N under wan_vlan_offload.
++ * @dev: DSA user netdevice the VLAN sits on.
++ * @vid: The VLAN's VID.
++ * @l3_if: wan.N's egress L3 interface.
++ * @mac: wan.N's MAC address.
++ * @svid: the user port's standalone VID (the S-tag to insert).
++ *
++ * Callable under RCU.
++ *
++ * Return: 0; -EXFULL if phase A is on with another wan.N; -ENOENT if it
++ * is off or the tables are not in place.
++ */
++int ppe_vlan_wan_vlan_get(const struct net_device *dev, u16 vid, u32 *l3_if,
++			  u8 *mac, u16 *svid)
++{
++	int ret = -ENOENT;
++
++	spin_lock_bh(&ppe_vlan_map_lock);
++	if (ppe_vlan.applied && (ppe_vlan.wan_opts & PPE_WAN_VLAN_A)) {
++		ret = -EXFULL;
++		if (ppe_vlan.wan.valid && dev->ifindex == ppe_vlan.wan.port_ifindex &&
++		    vid == ppe_vlan.wan.vid) {
++			*l3_if = PPE_VLAN_WAN_L3_IF;
++			ether_addr_copy(mac, ppe_vlan.wan.mac);
++			*svid = ppe_vlan.wan.svid;
++			ret = 0;
++		}
++	}
++	spin_unlock_bh(&ppe_vlan_map_lock);
++
++	return ret;
++}
++
++static int ppe_wan_vlan_param_set(const char *val, const struct kernel_param *kp)
++{
++	unsigned int v;
++	int ret;
++
++	ret = kstrtouint(val, 0, &v);
++	if (ret)
++		return ret;
++	/* Bit 1 is kept for phase B (wan.N -> LAN), not implemented. */
++	if ((v & ~PPE_WAN_VLAN_VALID) || ((v & PPE_WAN_VLAN_S_ALL) && !(v & PPE_WAN_VLAN_A)))
++		return -EINVAL;
++
++	rtnl_lock();
++	mutex_lock(&ppe_vlan_lock);
++	WRITE_ONCE(ppe_wan_vlan_param, v);
++	/* Not yet probed (module options): applied with the first reconcile. */
++	if (ppe_vlan.ppe_dev) {
++		cancel_delayed_work(&ppe_vlan.work);
++		ppe_vlan_reconcile();
++		pr_info("qcom_ppe: wan_vlan_offload set to %#x, applied %#x\n", v,
++			ppe_vlan.applied ? ppe_vlan.wan_opts : 0);
++	}
++	mutex_unlock(&ppe_vlan_lock);
++	rtnl_unlock();
++
++	return 0;
++}
++
++static const struct kernel_param_ops ppe_wan_vlan_param_ops = {
++	.set = ppe_wan_vlan_param_set,
++	.get = param_get_uint,
++};
++module_param_cb(wan_vlan_offload, &ppe_wan_vlan_param_ops, &ppe_wan_vlan_param, 0644);
++MODULE_PARM_DESC(wan_vlan_offload,
++		 "Tagged WAN (wan.N on a tag_8021q user port) in hardware: 0 off (default), 1 LAN -> wan.N, 5 = 1 + S-tag inserts for the other DSA egress; applied when written, hardware flows flushed");
++
+ static int ppe_vlan_param_get(char *buf, const struct kernel_param *kp)
+ {
+ 	return sysfs_emit(buf, "%d\n", ppe_vlan.applied);
+@@ -833,6 +1129,56 @@ static int ppe_vlan_dbg_show(struct seq_
+ }
+ DEFINE_SHOW_ATTRIBUTE(ppe_vlan_dbg);
+ 
++/* /sys/kernel/debug/ppe/wan_vlan: wan_vlan_offload state and registers. */
++static int ppe_vlan_wan_dbg_show(struct seq_file *seq, void *unused)
++{
++	const struct ppe_vlan_wan *w = &ppe_vlan.wan;
++	int i;
++
++	mutex_lock(&ppe_vlan_lock);
++	if (!ppe_vlan.ppe_dev) {
++		mutex_unlock(&ppe_vlan_lock);
++		return -ENODEV;
++	}
++
++	seq_printf(seq, "wan_vlan_offload %#x applied %#x vlan_xlt %d reasserts %u\n",
++		   READ_ONCE(ppe_wan_vlan_param), ppe_vlan.applied ? ppe_vlan.wan_opts : 0,
++		   ppe_vlan.applied, ppe_vlan.wan_reasserts);
++	if (ppe_vlan.applied && w->valid)
++		seq_printf(seq, "wan.N %s on %s vid %u svid %u l3_if %u others %u\n",
++			   w->name, w->port, w->vid, w->svid, PPE_VLAN_WAN_L3_IF, w->others);
++	else
++		seq_puts(seq, "wan.N none\n");
++	if (ppe_vlan.applied && ppe_vlan.wan_opts)
++		seq_printf(seq, "written eg-tpid %#010x port %u eg-vlan %#x\n",
++			   ppe_vlan.wan_eg_tpid, ppe_vlan.port, ppe_vlan.wan_port_eg);
++	for (i = 0; i < ppe_vlan.n_saved; i++) {
++		const struct ppe_vlan_saved *sv = &ppe_vlan.saved[i];
++
++		if (sv->addr == PPE_EG_VLAN_TPID_ADDR ||
++		    (sv->addr >= PPE_PORT_EG_VLAN_TBL_ADDR &&
++		     sv->addr < PPE_PORT_EG_VLAN_TBL_ADDR +
++				PPE_PORT_EG_VLAN_TBL_ENTRIES * PPE_PORT_EG_VLAN_TBL_INC))
++			seq_printf(seq, "saved %08llx 0x%08X\n",
++				   (unsigned long long)(ppe_vlan_phys + sv->addr), sv->val[0]);
++	}
++	ppe_vlan_dbg_table(seq, "tpid eg", PPE_EG_VLAN_TPID_ADDR, 4, 0, 1, 1, false);
++	ppe_vlan_dbg_table(seq, "tpid ipr", PPE_IPR_VLAN_TPID_ADDR, 4, 0, 1, 1, false);
++	ppe_vlan_dbg_table(seq, "port-eg-vlan", PPE_PORT_EG_VLAN_TBL_ADDR,
++			   PPE_PORT_EG_VLAN_TBL_INC, 0, 3, 1, false);
++	ppe_vlan_dbg_table(seq, "port-parsing", PPE_PORT_PARSING_ADDR,
++			   PPE_PORT_PARSING_INC, 0, 3, 1, false);
++	ppe_vlan_dbg_table(seq, "in-l3-if wan.N", PPE_IN_L3_IF_TBL_ADDR,
++			   PPE_IN_L3_IF_TBL_INC, PPE_VLAN_WAN_L3_IF, 1,
++			   PPE_IN_L3_IF_TBL_WORDS, false);
++	ppe_vlan_dbg_table(seq, "eg-l3-if wan.N", PPE_EG_L3_IF_TBL_ADDR,
++			   PPE_EG_L3_IF_TBL_INC, PPE_VLAN_WAN_L3_IF, 1, 3, true);
++	mutex_unlock(&ppe_vlan_lock);
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(ppe_vlan_wan_dbg);
++
+ void ppe_vlan_init(struct ppe_device *ppe_dev)
+ {
+ 	struct resource *res;
+@@ -846,9 +1192,12 @@ void ppe_vlan_init(struct ppe_device *pp
+ 				    IORESOURCE_MEM, 0);
+ 	ppe_vlan_phys = res ? res->start : 0;
+ 
+-	if (ppe_dev->debugfs_root)
++	if (ppe_dev->debugfs_root) {
+ 		debugfs_create_file("vlan_xlt", 0444, ppe_dev->debugfs_root,
+ 				    NULL, &ppe_vlan_dbg_fops);
++		debugfs_create_file("wan_vlan", 0444, ppe_dev->debugfs_root,
++				    NULL, &ppe_vlan_wan_dbg_fops);
++	}
+ 
+ 	INIT_DELAYED_WORK(&ppe_vlan.work, ppe_vlan_work_fn);
+ 	ppe_vlan.nb.notifier_call = ppe_vlan_netdev_event;
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_vlan.h
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_vlan.h
+@@ -6,6 +6,7 @@
+ #ifndef __PPE_VLAN_H__
+ #define __PPE_VLAN_H__
+ 
++#include <linux/bits.h>
+ #include <linux/types.h>
+ 
+ #include "ppe.h"
+@@ -23,6 +24,14 @@ struct net_device;
+ 
+ int ppe_vlan_l3_if_get(const struct net_device *dev, u32 *l3_if, u8 *mac);
+ 
++/* qcom_ppe.wan_vlan_offload bits */
++#define PPE_WAN_VLAN_A		BIT(0)	/* LAN -> wan.N in hardware */
++#define PPE_WAN_VLAN_S_ALL	BIT(2)	/* other DSA egress: S insert, no C */
++
++unsigned int ppe_vlan_wan_opts(void);
++int ppe_vlan_wan_vlan_get(const struct net_device *dev, u16 vid, u32 *l3_if,
++			  u8 *mac, u16 *svid);
++
+ void ppe_vlan_init(struct ppe_device *ppe_dev);
+ void ppe_vlan_exit(struct ppe_device *ppe_dev);
+ 

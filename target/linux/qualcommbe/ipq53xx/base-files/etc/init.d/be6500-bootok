@@ -2,8 +2,11 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
 # Mark the current boot as successful for the Xiaomi dual-slot U-Boot,
-# like the stock /etc/init.d/boot_check. Only touches the env when a
-# value actually differs, and writes all changes in one fw_setenv call.
+# like the stock /etc/init.d/boot_check, and keep the U-Boot serial
+# console and boot delay on (uart_en=1, boot_wait=on, as qualcommax sets
+# for its Xiaomi devices at sysupgrade; the stock defaults are 0/off and
+# the stock U-Boot then disables its console). Only touches the env when
+# a value actually differs, and writes all changes in one fw_setenv call.
 
 START=99
 
@@ -29,7 +32,7 @@ boot() {
 	changes=""
 	for key in flag_boot_success=1 flag_try_sys1_failed=0 \
 		   flag_try_sys2_failed=0 flag_ota_reboot=0 \
-		   "flag_last_success=$slot"; do
+		   "flag_last_success=$slot" uart_en=1 boot_wait=on; do
 		want="${key#*=}"
 		key="${key%%=*}"
 		have="$(fw_printenv -n "$key" 2>/dev/null)"

@@ -1,0 +1,43 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] net: ethernet: qualcomm: ppe: refresh lastused when software refreshes a flow
+
+lastused was set only on FLOW_CLS_STATS. The flowtable asks for stats
+only after a tenth of a flow's timeout has passed without a refresh
+(nf_flow_offload_stats()). With one direction of a connection in
+hardware and the other in software (LAN -> wan.N upload, the TCP ACKs
+back in software), the software path refreshes the flow every second, no
+stats request ever comes, and debugfs showed the hardware direction idle
+for as long as it ran (idle_s growing by 5 every 5 s while hw_packets
+grew).
+
+The refresh reaches the driver as a REPLACE on the existing cookie, and
+ppe_offload_flow_stale() already reads the counter there: when it moved,
+refresh lastused too. The stats deltas are untouched. Forwarding was not
+affected: the software refresh keeps the connection, last_seen keeps the
+entry.
+
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_offload.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_offload.c
+@@ -1009,6 +1009,12 @@ static int ppe_offload_flow_forget(struc
+  * keeps such a zombie; dropping it lets this very refresh program the flow
+  * afresh. An entry superseded in the table (flow_valid clear) is stale by
+  * definition. The first refresh only takes the baseline.
++ *
++ * Moving counters also refresh lastused: while software refreshes the
++ * flow, its timeout never runs down far enough for the flowtable to ask
++ * for FLOW_CLS_STATS (nf_flow_offload_stats() waits for a tenth of the
++ * timeout to pass), so lastused would otherwise keep the time the flow
++ * was programmed.
+  */
+ static bool ppe_offload_flow_stale(struct ppe_offload_priv *priv,
+ 				   struct ppe_offload_flow_entry *entry)
+@@ -1030,6 +1036,7 @@ static bool ppe_offload_flow_stale(struc
+ 	if (ppe_offload_counter_delta(packets, entry->refresh_packets,
+ 				      PPE_IN_FLOW_CNT_TBL_PKT_MAX)) {
+ 		entry->refresh_packets = packets;
++		entry->lastused = jiffies;
+ 		return false;
+ 	}
+ 

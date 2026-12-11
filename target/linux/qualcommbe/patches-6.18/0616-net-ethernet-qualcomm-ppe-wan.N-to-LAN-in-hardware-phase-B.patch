@@ -1,0 +1,844 @@
+From: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+Subject: [PATCH] net: ethernet: qualcomm: ppe: wan.N to LAN in hardware (phase B)
+
+wan_vlan_offload=2 adds the other direction of a tagged WAN behind
+tag_8021q: frames arrive on the conduit as [S 3073][C N]. The parser
+has to walk both tags and the VLAN translation has to key on both,
+which takes the conduit port's core role; in that role a single tag is
+parsed as the S-tag. So, after phase A and in this order:
+
+1. wan.N's VSI (CPU and conduit, flood to the CPU, no learning), tags
+   unmodified, VSI -> its L3 interface, which routes IPv4 on wan's
+   MY_MAC slot
+2. S-key rules next to the C-key ones: each map (S = its VID, no C)
+   and wan.N (S = the port's standalone VID, C = N); unused while the
+   port is edge
+3. CPU port: S-VLAN egress type (wan_vlan_b_cpu=1: also both tag modes
+   tagged in port mode, as the rtl8_4 path), so the flood and exception
+   path re-emits the S-tag
+4. ingress S-TPID 0x8100 (IPR, TPR)
+5. conduit port: core role
+6. C-key rules cleared
+
+Hardware flows are flushed before and none is added until the end.
+Every write is saved first and read back after; a mismatch is logged
+with step, address and values and everything is restored. Going back
+(0 or 1 written, conduit gone) is the restore in reverse write order,
+so the C-key rules return first. The EDMA port writes the TPIDs, the
+CPU port egress entry and the parsing role back when the conduit
+opens: the reconcile compares those words and writes all tables again
+when one changed.
+
+With phase B the flow engine accepts IPv4 flows from wan.N (its own
+L3 interface, DNAT checked against wan.N's address) and every DSA
+egress flow inserts its tag as an S-tag (as 5 does). IPv6 from wan.N
+and a second wan.N are declined and counted; wan_vlan_in_programmed
+counts the flows added.
+
+Test knobs: wan_vlan_b_stop=k writes only steps 1..k (the flow engine
+stays at phase A below step 5). debugfs ppe/wan_vlan shows the step
+reached, the written chip-wide words, the last read-back failure and
+the S-key, wan.N VSI and TPR entries.
+
+The S-key VID fields of the XLT rule are W0 bits 12 (include) and
+24:13.
+
+Signed-off-by: Jun-Hyuk Kim <junhyukkim38@gmail.com>
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_offload.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_offload.c
+@@ -221,6 +221,8 @@ static atomic64_t ppe_offload_decl_dsa_v
+ static atomic64_t ppe_offload_decl_pppoe;
+ static atomic64_t ppe_offload_decl_dnat_foreign;
+ static atomic64_t ppe_offload_wan_vlan_programmed;
++/* Phase B: flows from wan.N added. */
++static atomic64_t ppe_offload_wan_vlan_in_programmed;
+ 
+ /* Total number of hardware-addressable flow-table slots, derived from
+  * the width of the index field hardware reports a HASH-mode add's
+@@ -1078,6 +1080,9 @@ static int ppe_offload_flow_replace(stru
+ 	bool vlan_push_seen = false;
+ 	bool ingress_vlan_bad = false;
+ 	bool ingress_dsa_vlan = false;
++	/* Phase B of wan_vlan_offload: the flow comes from wan.N. */
++	bool wan_vlan_in = false;
++	u32 wan_vlan_in_l3_if = 0;
+ 	bool dst_on_ingress = false;
+ 	bool src_via_ingress = false;
+ 	bool ingress_dsa = false;
+@@ -1285,12 +1290,40 @@ static int ppe_offload_flow_replace(stru
+ #if IS_ENABLED(CONFIG_NET_DSA)
+ 		/* A VLAN upper of a DSA user port (wan.10 behind tag_8021q):
+ 		 * the parser does not classify past the second tag, and the
+-		 * VLAN has no L3 interface of its own. Software path.
++		 * VLAN has no L3 interface of its own. Software path, unless
++		 * phase B of wan_vlan_offload is in place for it (conduit in
++		 * core role, an S + C key rule and an L3 interface of its own).
+ 		 */
+-		if (ingress_vlan_vid && dsa_user_dev_check(idev))
+-			ingress_dsa_vlan = true;
++		if (ingress_vlan_vid && dsa_user_dev_check(idev)) {
++			int wret = ppe_vlan_wan_in_get(idev, ingress_vlan_vid,
++						       &wan_vlan_in_l3_if);
++
++			/* Phase B (ppe_vlan.c): one wan.N, IPv4. */
++			if (!wret && !ipv6) {
++				wan_vlan_in = true;
++			} else if (wret != -ENOENT) {
++				if (ipv6)
++					atomic64_inc(&ppe_offload_decl_dsa_vlan_ipv6);
++				else
++					atomic64_inc(&ppe_offload_decl_dsa_vlan_extra);
++				rcu_read_unlock();
++				return ppe_offload_decline("ingress ifindex %d vlan %u: %s from a tagged wan not offloaded",
++							    meta.key->ingress_ifindex, ingress_vlan_vid,
++							    ipv6 ? "ipv6" : "a second wan.N");
++			} else {
++				ingress_dsa_vlan = true;
++			}
++		}
+ #endif
+-		if (ingress_vlan_vid) {
++		if (wan_vlan_in) {
++			/* wan.N itself: its address for the DNAT check. */
++			l3dev = __vlan_find_dev_deep_rcu(idev, htons(ETH_P_8021Q),
++							 ingress_vlan_vid);
++			if (!l3dev) {
++				ingress_vlan_bad = true;
++				idev = NULL;
++			}
++		} else if (ingress_vlan_vid) {
+ 			/* The tag must name a VLAN upper of the very device
+ 			 * the frames arrive on. A DSA user port is excluded:
+ 			 * its tags are a VLAN-aware bridge's, and the
+@@ -1332,7 +1365,9 @@ static int ppe_offload_flow_replace(stru
+ 		if (idev && ppe_offload_conduit_8021q(idev)) {
+ 			u32 l3;
+ 
+-			if (ppe_vlan_l3_if_get(udev, &l3, NULL))
++			if (wan_vlan_in)
++				vlan_ingress_l3_if = wan_vlan_in_l3_if;
++			else if (ppe_vlan_l3_if_get(udev, &l3, NULL))
+ 				vlan_ingress_missing = true;
+ 			else
+ 				vlan_ingress_l3_if = l3;
+@@ -1897,6 +1932,8 @@ static int ppe_offload_flow_replace(stru
+ 	ppe_offload_flow_own(priv, entry);
+ 	if (wan_vlan_vid)
+ 		atomic64_inc(&ppe_offload_wan_vlan_programmed);
++	if (wan_vlan_in)
++		atomic64_inc(&ppe_offload_wan_vlan_in_programmed);
+ 
+ 	/* An unbridged port has no FDB to move the client with. */
+ 	if (egress.dsa_fixed && egress.bridge_ifindex) {
+@@ -3389,6 +3426,8 @@ static int ppe_offload_dbg_declines_show
+ 	seq_printf(seq, "dnat_foreign %lld\n", atomic64_read(&ppe_offload_decl_dnat_foreign));
+ 	seq_printf(seq, "wan_vlan_programmed %lld (not a decline: flows towards wan.N added)\n",
+ 		   atomic64_read(&ppe_offload_wan_vlan_programmed));
++	seq_printf(seq, "wan_vlan_in_programmed %lld (not a decline: flows from wan.N added)\n",
++		   atomic64_read(&ppe_offload_wan_vlan_in_programmed));
+ 
+ 	return 0;
+ }
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_regs.h
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_regs.h
+@@ -221,6 +221,8 @@
+ #define PPE_XLT_RULE_W0_VALID			BIT(0)
+ #define PPE_XLT_RULE_W0_PORT_BITMAP		GENMASK(8, 1)
+ #define PPE_XLT_RULE_W0_SKEY_FMT		GENMASK(11, 9)
++#define PPE_XLT_RULE_W0_SKEY_VID_INCL		BIT(12)
++#define PPE_XLT_RULE_W0_SKEY_VID		GENMASK(24, 13)
+ #define PPE_XLT_RULE_W0_CKEY_FMT_0		BIT(31)
+ #define PPE_XLT_RULE_W1_CKEY_FMT_1		GENMASK(1, 0)
+ #define PPE_XLT_RULE_W1_CKEY_VID_INCL		BIT(2)
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_vlan.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_vlan.c
+@@ -153,14 +153,8 @@ int ppe_vlan_xlt_action_set(struct ppe_d
+  *
+  * Return: 0 on success, negative error code otherwise.
+  */
+-int ppe_vlan_vsi_set(struct ppe_device *ppe_dev, u32 vsi, u8 members,
+-		     u8 flood)
++static void ppe_vlan_vsi_val(u32 *val, u8 members, u8 flood)
+ {
+-	u32 val[2] = {};
+-
+-	if (vsi >= PPE_VSI_TBL_ENTRIES)
+-		return -EINVAL;
+-
+ 	PPE_VSI_SET_MEMBER_PORT_BITMAP(val, members);
+ 	PPE_VSI_SET_UUC_BITMAP(val, flood);
+ 	PPE_VSI_SET_UMC_BITMAP(val, flood);
+@@ -169,6 +163,17 @@ int ppe_vlan_vsi_set(struct ppe_device *
+ 	PPE_VSI_SET_NEW_ADDR_FWD_CMD(val, PPE_ACTION_FORWARD);
+ 	PPE_VSI_SET_STATION_MOVE_LRN_EN(val, false);
+ 	PPE_VSI_SET_STATION_MOVE_FWD_CMD(val, PPE_ACTION_FORWARD);
++}
++
++int ppe_vlan_vsi_set(struct ppe_device *ppe_dev, u32 vsi, u8 members,
++		     u8 flood)
++{
++	u32 val[2] = {};
++
++	if (vsi >= PPE_VSI_TBL_ENTRIES)
++		return -EINVAL;
++
++	ppe_vlan_vsi_val(val, members, flood);
+ 
+ 	return regmap_bulk_write(ppe_dev->regmap,
+ 				 PPE_VSI_TBL_ADDR + vsi * PPE_VSI_TBL_INC,
+@@ -234,7 +239,18 @@ int ppe_vlan_l3_vsi_set(struct ppe_devic
+  */
+ #define PPE_VLAN_SAVED_WAN	4
+ #define PPE_VLAN_WAN_L3_IF	(PPE_VLAN_L3_IF_BASE + PPE_VLAN_MAX_MAPS)
+-#define PPE_WAN_VLAN_VALID	(PPE_WAN_VLAN_A | PPE_WAN_VLAN_S_ALL)
++/* Phase B (wan.N -> LAN): S-key rules from index 8 (one per map, then
++ * wan.N), wan.N's VSI after the maps'.
++ */
++#define PPE_VLAN_SRULE_BASE	8
++#define PPE_VLAN_WAN_VSI	(PPE_VLAN_VSI_BASE + PPE_VLAN_MAX_MAPS)
++/* Phase B: VSI, EG_VSI_TAG, L3_VSI, IN_L3_IF of wan.N; action and rule
++ * per S-key rule; CPU port egress VLAN, IPR and TPR TPID, conduit port
++ * parsing; the C-key rules once more before they are cleared.
++ */
++#define PPE_VLAN_SAVED_B	(4 + 2 * (PPE_VLAN_MAX_MAPS + 1) + 4 + PPE_VLAN_MAX_MAPS)
++#define PPE_VLAN_B_STEPS	6
++#define PPE_VLAN_B_REGS		4
+ #define PPE_VLAN_MAX_WORDS	4
+ /* Let a burst of netdevice events (bridge setup, network restart)
+  * settle before the tables are looked at.
+@@ -279,12 +295,32 @@ static struct {
+ 	struct ppe_vlan_map maps[PPE_VLAN_MAX_MAPS];
+ 	int n_saved;
+ 	struct ppe_vlan_saved saved[PPE_VLAN_MAX_MAPS * PPE_VLAN_SAVED_PER_MAP +
+-				   PPE_VLAN_SAVED_WAN];
+-	/* wan_vlan_offload as applied with the tables, and its wan.N. */
++				   PPE_VLAN_SAVED_WAN + PPE_VLAN_SAVED_B];
++	/* wan_vlan_offload as applied with the tables (for the flow
++	 * engine), as requested then, and its wan.N.
++	 */
+ 	unsigned int wan_opts;
++	unsigned int wan_req;
+ 	struct ppe_vlan_wan wan;
+ 	u32 wan_eg_tpid, wan_port_eg;
+ 	unsigned int wan_reasserts;
++	/* Phase B: b_stop/b_cpu as installed, the last step written, why it
++	 * was not written, the chip-wide words it left (compared on every
++	 * reconcile: the EDMA port writes them back when the conduit opens),
++	 * and the last read-back failure (kept for debugfs).
++	 */
++	unsigned int b_stop, b_cpu;
++	int b_step;
++	const char *b_skip;
++	int n_b_regs;
++	struct {
++		u32 addr;
++		u32 val;
++	} b_regs[PPE_VLAN_B_REGS];
++	struct {
++		int step;
++		u32 addr, read, want;
++	} b_fail;
+ 	/* Why the tables are not in place, for debugfs. */
+ 	const char *reason;
+ 	unsigned int changes;
+@@ -299,12 +335,27 @@ static struct {
+ static DEFINE_MUTEX(ppe_vlan_lock);
+ static DEFINE_SPINLOCK(ppe_vlan_map_lock);
+ 
+-/* qcom_ppe.wan_vlan_offload as requested (applied: ppe_vlan.wan_opts). */
++/* Physical base of the PPE register space, for the absolute addresses. */
++static resource_size_t ppe_vlan_phys;
++
++/* qcom_ppe.wan_vlan_offload as requested (applied: ppe_vlan.wan_opts),
++ * and the phase B test knobs wan_vlan_b_stop and wan_vlan_b_cpu.
++ */
+ static unsigned int ppe_wan_vlan_param;
++static unsigned int ppe_wan_vlan_b_stop;
++static unsigned int ppe_wan_vlan_b_cpu;
+ 
+ static unsigned int ppe_vlan_wan_want(void)
+ {
+-	return ppe_flow_offload ? READ_ONCE(ppe_wan_vlan_param) : 0;
++	unsigned int v = ppe_flow_offload ? READ_ONCE(ppe_wan_vlan_param) : 0;
++
++	/* Phase B needs phase A, and S inserts on every DSA egress: with
++	 * the conduit port in core role a single tag is parsed as the
++	 * S-tag, which a C insert would leave in place.
++	 */
++	if (v & PPE_WAN_VLAN_B)
++		v |= PPE_WAN_VLAN_A | PPE_WAN_VLAN_S_ALL;
++	return v;
+ }
+ 
+ static int ppe_vlan_save(u32 addr, u32 words)
+@@ -561,6 +612,9 @@ static void ppe_vlan_remove(void)
+ 	ret |= ppe_vlan_rebind_port();
+ 	ppe_vlan.n_maps = 0;
+ 	ppe_vlan.wan_opts = 0;
++	ppe_vlan.wan_req = 0;
++	ppe_vlan.b_step = 0;
++	ppe_vlan.n_b_regs = 0;
+ 	memset(&ppe_vlan.wan, 0, sizeof(ppe_vlan.wan));
+ 	pr_info("qcom_ppe: vlan_xlt: tables removed (%u hardware flows flushed)%s\n",
+ 		flushed, ret ? ", restore errors" : "");
+@@ -638,11 +692,250 @@ static void ppe_vlan_wan_assert(void)
+ 		tpid, ppe_vlan.port, eg);
+ }
+ 
++/* ---- phase B: wan.N -> LAN ----------------------------------------------
++ *
++ * The parser has to walk [S 3073][C N] to find the L3 header and key the
++ * VLAN translation on both tags, which takes the conduit port's core
++ * role; in that role a single tag is parsed as the S-tag, so every rule
++ * moves to the S key, and the CPU port must re-emit S-tags on the flood
++ * and exception path. Written in an order that keeps the existing traffic
++ * matched at every point (hardware flows are flushed before, and none is
++ * added until the end):
++ * 1 wan.N's VSI, egress tag modes, VSI -> L3_IF, L3_IF routing
++ * 2 S-key rules next to the C-key ones (unused while the port is edge)
++ * 3 CPU port: S-VLAN egress type (wan_vlan_b_cpu=1: also both tag modes
++ *   tagged, port mode instead of per-VSI, as the rtl8_4 path)
++ * 4 IPR and TPR S-TPID 0x8100
++ * 5 conduit port: core role
++ * 6 C-key rules cleared
++ * Every write is saved first and read back after; a mismatch stops and
++ * restores everything. wan_vlan_b_stop=k stops after step k (test).
++ * Going back is the restore, in reverse write order.
++ */
++static int ppe_vlan_b_mismatch(int step, u32 addr, u32 read, u32 want)
++{
++	ppe_vlan.b_fail.step = step;
++	ppe_vlan.b_fail.addr = addr;
++	ppe_vlan.b_fail.read = read;
++	ppe_vlan.b_fail.want = want;
++	pr_warn("qcom_ppe: wan_vlan_offload: phase B step %d: %08llx reads %#010x, expected %#010x\n",
++		step, (unsigned long long)(ppe_vlan_phys + addr), read, want);
++	return -EIO;
++}
++
++static int ppe_vlan_b_put(int step, u32 addr, const u32 *val, int words)
++{
++	struct regmap *regmap = ppe_vlan.ppe_dev->regmap;
++	u32 rd[PPE_VLAN_MAX_WORDS];
++	int i, ret;
++
++	ret = ppe_vlan_save(addr, words);
++	ret = ret ?: regmap_bulk_write(regmap, addr, val, words);
++	ret = ret ?: regmap_bulk_read(regmap, addr, rd, words);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < words; i++)
++		if (rd[i] != val[i])
++			return ppe_vlan_b_mismatch(step, addr + i * 4, rd[i], val[i]);
++	return 0;
++}
++
++static int ppe_vlan_b_update(int step, u32 addr, u32 mask, u32 bits)
++{
++	struct regmap *regmap = ppe_vlan.ppe_dev->regmap;
++	u32 rd;
++	int ret;
++
++	ret = ppe_vlan_save(addr, 1);
++	ret = ret ?: regmap_update_bits(regmap, addr, mask, bits);
++	ret = ret ?: regmap_read(regmap, addr, &rd);
++	if (ret)
++		return ret;
++	if ((rd & mask) != bits)
++		return ppe_vlan_b_mismatch(step, addr, rd, (rd & ~mask) | bits);
++
++	if (ppe_vlan.n_b_regs < PPE_VLAN_B_REGS) {
++		ppe_vlan.b_regs[ppe_vlan.n_b_regs].addr = addr;
++		ppe_vlan.b_regs[ppe_vlan.n_b_regs].val = rd;
++		ppe_vlan.n_b_regs++;
++	}
++	return 0;
++}
++
++/* Rule keyed on the S-tag (VID @svid) and on the C-tag: VID @cvid, or
++ * untagged when @cvid is negative.
++ */
++static void ppe_vlan_xlt_skey_val(u32 *val, u32 port, u16 svid, int cvid)
++{
++	u32 ckey = cvid < 0 ? PPE_XLT_KEY_FMT_UNTAGGED : PPE_XLT_KEY_FMT_TAGGED;
++
++	memset(val, 0, PPE_XLT_RULE_TBL_WORDS * sizeof(*val));
++	val[0] = PPE_XLT_RULE_W0_VALID;
++	val[0] |= FIELD_PREP(PPE_XLT_RULE_W0_PORT_BITMAP, BIT(port));
++	val[0] |= FIELD_PREP(PPE_XLT_RULE_W0_SKEY_FMT, PPE_XLT_KEY_FMT_TAGGED);
++	val[0] |= PPE_XLT_RULE_W0_SKEY_VID_INCL;
++	val[0] |= FIELD_PREP(PPE_XLT_RULE_W0_SKEY_VID, svid);
++	val[0] |= (ckey & BIT(0)) ? PPE_XLT_RULE_W0_CKEY_FMT_0 : 0;
++	val[1] = FIELD_PREP(PPE_XLT_RULE_W1_CKEY_FMT_1, ckey >> 1);
++	if (cvid >= 0) {
++		val[1] |= PPE_XLT_RULE_W1_CKEY_VID_INCL;
++		val[1] |= FIELD_PREP(PPE_XLT_RULE_W1_CKEY_VID, cvid);
++	}
++}
++
++/* Called from ppe_vlan_install() after the maps and phase A, with
++ * @wmap the map of wan.N's port (its MY_MAC slot carries wan.N's MAC).
++ */
++static int ppe_vlan_write_b(const struct ppe_vlan_map *wmap)
++{
++	unsigned int stop = ppe_vlan.b_stop ? ppe_vlan.b_stop : PPE_VLAN_B_STEPS;
++	const struct ppe_vlan_wan *w = &ppe_vlan.wan;
++	struct ppe_l3_if_in_entry in = {}, rd = {};
++	int i, n = ppe_vlan.n_maps, ret;
++	u32 val[PPE_VLAN_MAX_WORDS];
++	u32 tag = 0, addr, mask, bits;
++
++	/* 1: wan.N's VSI (CPU and conduit, flood to the CPU, no learning),
++	 * tags unmodified, VSI -> L3_IF, IPv4 routing on wan's MY_MAC.
++	 */
++	memset(val, 0, sizeof(val));
++	ppe_vlan_vsi_val(val, BIT(0) | BIT(ppe_vlan.port), BIT(0));
++	ret = ppe_vlan_b_put(1, PPE_VSI_TBL_ADDR + PPE_VLAN_WAN_VSI * PPE_VSI_TBL_INC, val, 2);
++	for (i = 0; i < 8; i++)
++		tag |= PPE_EG_VSI_TAG_PORT_MODE(i, PPE_EG_VSI_TAG_MODE_UNMODIFIED);
++	ret = ret ?: ppe_vlan_b_put(1, PPE_EG_VSI_TAG_ADDR + PPE_VLAN_WAN_VSI * PPE_EG_VSI_TAG_INC,
++				    &tag, 1);
++	val[0] = PPE_L3_VSI_L3_IF_VALID | FIELD_PREP(PPE_L3_VSI_L3_IF_INDEX, PPE_VLAN_WAN_L3_IF);
++	ret = ret ?: ppe_vlan_b_put(1, PPE_L3_VSI_ADDR + PPE_VLAN_WAN_VSI * PPE_L3_VSI_INC, val, 1);
++	if (ret)
++		return ret;
++
++	addr = PPE_IN_L3_IF_TBL_ADDR + PPE_VLAN_WAN_L3_IF * PPE_IN_L3_IF_TBL_INC;
++	in.mru = ETH_DATA_LEN;
++	in.mtu = ETH_DATA_LEN;
++	in.mru_ipv6 = ETH_DATA_LEN;
++	in.mtu_ipv6 = ETH_DATA_LEN;
++	in.ttl_exceed_cmd = PPE_L3_IF_ACTION_REDIRECT_TO_CPU;
++	in.ttl_exceed_de_acce = true;
++	in.ipv4_uc_route_en = true;
++	in.mac_bitmap = BIT(wmap->my_mac);
++	ret = ppe_vlan_save(addr, PPE_IN_L3_IF_TBL_WORDS);
++	ret = ret ?: ppe_l3_if_in_entry_set(ppe_vlan.ppe_dev, PPE_VLAN_WAN_L3_IF, &in);
++	ret = ret ?: ppe_l3_if_in_entry_get(ppe_vlan.ppe_dev, PPE_VLAN_WAN_L3_IF, &rd);
++	if (ret)
++		return ret;
++	if (!rd.ipv4_uc_route_en || rd.mac_bitmap != in.mac_bitmap)
++		return ppe_vlan_b_mismatch(1, addr, rd.mac_bitmap, in.mac_bitmap);
++	ppe_vlan.b_step = 1;
++	if (stop == 1)
++		return 0;
++
++	/* 2: S-key rules: each map (S = its VID, no C), wan.N (S = the
++	 * port's standalone VID, C = N). The plain rule of wan's map says
++	 * "no C", so it does not catch wan.N.
++	 */
++	for (i = 0; i <= n; i++) {
++		u32 idx = PPE_VLAN_SRULE_BASE + i;
++		u32 vsi = i < n ? ppe_vlan.maps[i].vsi : PPE_VLAN_WAN_VSI;
++
++		memset(val, 0, sizeof(val));
++		val[1] = PPE_XLT_ACTION_W1_VSI_CMD | FIELD_PREP(PPE_XLT_ACTION_W1_VSI, vsi);
++		ret = ppe_vlan_b_put(2, PPE_XLT_ACTION_TBL_ADDR + idx * PPE_XLT_ACTION_TBL_INC,
++				     val, PPE_XLT_ACTION_TBL_WORDS);
++		if (i < n)
++			ppe_vlan_xlt_skey_val(val, ppe_vlan.port, ppe_vlan.maps[i].vid, -1);
++		else
++			ppe_vlan_xlt_skey_val(val, ppe_vlan.port, w->svid, w->vid);
++		ret = ret ?: ppe_vlan_b_put(2, PPE_XLT_RULE_TBL_ADDR + idx * PPE_XLT_RULE_TBL_INC,
++					    val, PPE_XLT_RULE_TBL_WORDS);
++		if (ret)
++			return ret;
++	}
++	ppe_vlan.b_step = 2;
++	if (stop == 2)
++		return 0;
++
++	/* 3: the CPU port re-emits S-tags. */
++	addr = PPE_PORT_EG_VLAN_TBL_ADDR + EDMA_CPU_PORT_PROFILE_ID * PPE_PORT_EG_VLAN_TBL_INC;
++	if (ppe_vlan.b_cpu) {
++		mask = PPE_PORT_EG_VLAN_TBL_VLAN_TYPE | PPE_PORT_EG_VLAN_TBL_CTAG_MODE |
++		       PPE_PORT_EG_VLAN_TBL_STAG_MODE | PPE_PORT_EG_VLAN_TBL_VSI_TAG_MODE_EN;
++		bits = PPE_PORT_EG_VLAN_TBL_VLAN_TYPE |
++		       FIELD_PREP(PPE_PORT_EG_VLAN_TBL_CTAG_MODE, PPE_EG_VLAN_TAG_MODE_TAGGED) |
++		       FIELD_PREP(PPE_PORT_EG_VLAN_TBL_STAG_MODE, PPE_EG_VLAN_TAG_MODE_TAGGED);
++	} else {
++		mask = PPE_PORT_EG_VLAN_TBL_VLAN_TYPE;
++		bits = PPE_PORT_EG_VLAN_TBL_VLAN_TYPE;
++	}
++	ret = ppe_vlan_b_update(3, addr, mask, bits);
++	if (ret)
++		return ret;
++	ppe_vlan.b_step = 3;
++	if (stop == 3)
++		return 0;
++
++	/* 4: ingress S-TPID 0x8100 (the C-TPID is 0x8100 already). */
++	bits = FIELD_PREP(PPE_VLAN_TPID_STAG, ETH_P_8021Q);
++	ret = ppe_vlan_b_update(4, PPE_IPR_VLAN_TPID_ADDR, PPE_VLAN_TPID_STAG, bits);
++	ret = ret ?: ppe_vlan_b_update(4, PPE_TPR_VLAN_TPID_ADDR, PPE_VLAN_TPID_STAG, bits);
++	if (ret)
++		return ret;
++	ppe_vlan.b_step = 4;
++	if (stop == 4)
++		return 0;
++
++	/* 5: the conduit port parses S then C. */
++	ret = ppe_vlan_b_update(5, PPE_PORT_PARSING_ADDR + ppe_vlan.port * PPE_PORT_PARSING_INC,
++				PPE_PORT_PARSING_PORT_ROLE, PPE_PORT_PARSING_PORT_ROLE);
++	if (ret)
++		return ret;
++	ppe_vlan.b_step = 5;
++	if (stop == 5)
++		return 0;
++
++	/* 6: the C-key rules go (saved again first: they come back first). */
++	memset(val, 0, sizeof(val));
++	for (i = 0; i < n; i++) {
++		ret = ppe_vlan_b_put(6, PPE_XLT_RULE_TBL_ADDR +
++				     ppe_vlan.maps[i].rule * PPE_XLT_RULE_TBL_INC,
++				     val, PPE_XLT_RULE_TBL_WORDS);
++		if (ret)
++			return ret;
++	}
++	ppe_vlan.b_step = 6;
++	return 0;
++}
++
++/* The EDMA port writes the TPIDs, the CPU port egress VLAN entry and the
++ * conduit's parsing role back when it opens: whether phase B's words are
++ * still in place.
++ */
++static bool ppe_vlan_b_drift(void)
++{
++	u32 v;
++	int i;
++
++	for (i = 0; i < ppe_vlan.n_b_regs; i++) {
++		if (regmap_read(ppe_vlan.ppe_dev->regmap, ppe_vlan.b_regs[i].addr, &v))
++			continue;
++		if (v == ppe_vlan.b_regs[i].val)
++			continue;
++		pr_info("qcom_ppe: wan_vlan_offload: phase B word %08llx found %#010x (written %#010x), writing the tables again\n",
++			(unsigned long long)(ppe_vlan_phys + ppe_vlan.b_regs[i].addr), v,
++			ppe_vlan.b_regs[i].val);
++		return true;
++	}
++	return false;
++}
++
+ static int ppe_vlan_install(struct net_device *conduit, const struct ppe_vlan_map *maps,
+-			    int n, unsigned int wan_opts, const struct ppe_vlan_wan *wan)
++			    int n, unsigned int wan_opts, const struct ppe_vlan_wan *wan,
++			    unsigned int b_stop, unsigned int b_cpu)
+ {
+ 	struct edma_port_priv *port_priv = netdev_priv(conduit);
+-	const struct ppe_vlan_map *m;
++	const struct ppe_vlan_map *m, *wmap = NULL;
++	unsigned int wan_req = wan_opts;
+ 	int i, ret;
+ 
+ 	ppe_vlan.port = port_priv->ppe_port->port_id;
+@@ -654,6 +947,33 @@ static int ppe_vlan_install(struct net_d
+ 	memcpy(&ppe_vlan.wan, wan, sizeof(*wan));
+ 	if (!(wan_opts & PPE_WAN_VLAN_A))
+ 		memset(&ppe_vlan.wan, 0, sizeof(ppe_vlan.wan));
++	ppe_vlan.wan_req = wan_req;
++	ppe_vlan.b_stop = b_stop;
++	ppe_vlan.b_cpu = b_cpu;
++	ppe_vlan.b_step = 0;
++	ppe_vlan.n_b_regs = 0;
++	ppe_vlan.b_skip = NULL;
++
++	/* Phase B needs wan.N, its port's map with the same MAC (the MY_MAC
++	 * slot is shared), and the flow engine (routing on the L3_IFs).
++	 */
++	if (wan_opts & PPE_WAN_VLAN_B) {
++		for (i = 0; ppe_vlan.wan.valid && i < n; i++)
++			if (ppe_vlan.maps[i].vid == ppe_vlan.wan.svid)
++				wmap = &ppe_vlan.maps[i];
++		if (!ppe_vlan.wan.valid)
++			ppe_vlan.b_skip = "no wan.N";
++		else if (!wmap)
++			ppe_vlan.b_skip = "no map for the port of wan.N";
++		else if (!ether_addr_equal(wmap->mac, ppe_vlan.wan.mac))
++			ppe_vlan.b_skip = "wan.N has a MAC of its own";
++		else if (!ppe_vlan.route)
++			ppe_vlan.b_skip = "flow engine off";
++		if (ppe_vlan.b_skip) {
++			wan_opts &= ~(PPE_WAN_VLAN_B | PPE_WAN_VLAN_S_ALL);
++			ppe_vlan.wan_opts = wan_opts;
++		}
++	}
+ 
+ 	/* Save everything first, in the order it is written below; not
+ 	 * L3_VP_PORT, see ppe_vlan_rebind_port().
+@@ -698,14 +1018,26 @@ static int ppe_vlan_install(struct net_d
+ 		ret = ppe_vlan_write_map(&ppe_vlan.maps[i]);
+ 	if (!ret && (wan_opts & PPE_WAN_VLAN_A))
+ 		ret = ppe_vlan_write_wan();
++	if (!ret && (wan_opts & PPE_WAN_VLAN_B))
++		ret = ppe_vlan_write_b(wmap);
+ 	if (ret) {
+ 		ppe_vlan_restore();
+ 		ppe_vlan_rebind_port();
+ 		ppe_vlan.n_maps = 0;
+ 		ppe_vlan.wan_opts = 0;
++		ppe_vlan.wan_req = 0;
++		ppe_vlan.b_step = 0;
++		ppe_vlan.n_b_regs = 0;
+ 		memset(&ppe_vlan.wan, 0, sizeof(ppe_vlan.wan));
+ 		return ret;
+ 	}
++	/* Before the core role (b_stop 1..4) the flow engine stays at
++	 * phase A: frames still parse as before.
++	 */
++	if ((wan_opts & PPE_WAN_VLAN_B) && ppe_vlan.b_step < 5) {
++		wan_opts &= ~(PPE_WAN_VLAN_B | PPE_WAN_VLAN_S_ALL);
++		ppe_vlan.wan_opts = wan_opts;
++	}
+ 
+ 	spin_lock_bh(&ppe_vlan_map_lock);
+ 	ppe_vlan.applied = true;
+@@ -723,6 +1055,11 @@ static int ppe_vlan_install(struct net_d
+ 			ppe_vlan.wan.valid ? ppe_vlan.wan.name : "no wan.N",
+ 			PPE_VLAN_WAN_L3_IF,
+ 			ppe_vlan.wan.others ? ", further VLAN uppers declined" : "");
++	if (wan_req & PPE_WAN_VLAN_B)
++		pr_info("qcom_ppe: wan_vlan_offload: phase B %s (b_stop %u, b_cpu %u, step %d)%s%s\n",
++			ppe_vlan.b_skip ? "not written" : ppe_vlan.b_step == PPE_VLAN_B_STEPS ?
++			"in place" : "stopped", b_stop, b_cpu, ppe_vlan.b_step,
++			ppe_vlan.b_skip ? ": " : "", ppe_vlan.b_skip ? ppe_vlan.b_skip : "");
+ 
+ 	return 0;
+ }
+@@ -734,6 +1071,8 @@ static void ppe_vlan_reconcile(void)
+ {
+ 	struct ppe_vlan_map want[PPE_VLAN_MAX_MAPS] = {};
+ 	unsigned int want_opts = ppe_vlan_wan_want();
++	unsigned int b_stop = READ_ONCE(ppe_wan_vlan_b_stop);
++	unsigned int b_cpu = READ_ONCE(ppe_wan_vlan_b_cpu);
+ 	struct ppe_vlan_wan want_wan;
+ 	struct net_device *conduit;
+ 	const char *reason = NULL;
+@@ -767,14 +1106,24 @@ static void ppe_vlan_reconcile(void)
+ 	 * port binds itself again on an MTU or MAC change of the conduit;
+ 	 * take it out again (a no-op when it is still out).
+ 	 */
++	if (!(want_opts & PPE_WAN_VLAN_B))
++		b_stop = b_cpu = 0;
+ 	if (ppe_vlan.applied && n == ppe_vlan.n_maps && conduit &&
+ 	    !strcmp(conduit->name, ppe_vlan.conduit) &&
+ 	    !memcmp(want, ppe_vlan.maps, n * sizeof(*want)) &&
+-	    want_opts == ppe_vlan.wan_opts &&
++	    want_opts == ppe_vlan.wan_req &&
++	    b_stop == ppe_vlan.b_stop && b_cpu == ppe_vlan.b_cpu &&
+ 	    !memcmp(&want_wan, &ppe_vlan.wan, sizeof(want_wan))) {
+-		ppe_l3_if_port_bind(ppe_vlan.ppe_dev, ppe_vlan.port, 0, false);
+-		ppe_vlan_wan_assert();
+-		return;
++		/* Phase B's chip-wide words reset by the EDMA port: all
++		 * again, in order (a partial rewrite could leave the core
++		 * role without the TPID).
++		 */
++		if (!ppe_vlan_b_drift()) {
++			ppe_l3_if_port_bind(ppe_vlan.ppe_dev, ppe_vlan.port, 0, false);
++			ppe_vlan_wan_assert();
++			return;
++		}
++		ppe_vlan.wan_reasserts++;
+ 	}
+ 	if (!ppe_vlan.applied && !n) {
+ 		ppe_vlan.reason = reason;
+@@ -790,7 +1139,7 @@ static void ppe_vlan_reconcile(void)
+ 		return;
+ 	}
+ 
+-	ret = ppe_vlan_install(conduit, want, n, want_opts, &want_wan);
++	ret = ppe_vlan_install(conduit, want, n, want_opts, &want_wan, b_stop, b_cpu);
+ 	if (ret) {
+ 		ppe_vlan.reason = "programming the tables failed";
+ 		pr_warn("qcom_ppe: vlan_xlt: programming the tables failed: %d\n", ret);
+@@ -966,31 +1315,69 @@ int ppe_vlan_wan_vlan_get(const struct n
+ 	return ret;
+ }
+ 
+-static int ppe_wan_vlan_param_set(const char *val, const struct kernel_param *kp)
++/**
++ * ppe_vlan_wan_in_get() - Ingress of wan.N under phase B.
++ * @dev: DSA user netdevice the VLAN sits on.
++ * @vid: The VLAN's VID.
++ * @l3_if: wan.N's ingress L3 interface.
++ *
++ * Callable under RCU.
++ *
++ * Return: 0; -EXFULL if phase B is in place for another wan.N; -ENOENT
++ * if it is not in place.
++ */
++int ppe_vlan_wan_in_get(const struct net_device *dev, u16 vid, u32 *l3_if)
+ {
+-	unsigned int v;
+-	int ret;
++	int ret = -ENOENT;
+ 
+-	ret = kstrtouint(val, 0, &v);
+-	if (ret)
+-		return ret;
+-	/* Bit 1 is kept for phase B (wan.N -> LAN), not implemented. */
+-	if ((v & ~PPE_WAN_VLAN_VALID) || ((v & PPE_WAN_VLAN_S_ALL) && !(v & PPE_WAN_VLAN_A)))
+-		return -EINVAL;
++	spin_lock_bh(&ppe_vlan_map_lock);
++	if (ppe_vlan.applied && (ppe_vlan.wan_opts & PPE_WAN_VLAN_B)) {
++		ret = -EXFULL;
++		if (ppe_vlan.wan.valid && dev->ifindex == ppe_vlan.wan.port_ifindex &&
++		    vid == ppe_vlan.wan.vid) {
++			*l3_if = PPE_VLAN_WAN_L3_IF;
++			ret = 0;
++		}
++	}
++	spin_unlock_bh(&ppe_vlan_map_lock);
+ 
++	return ret;
++}
++
++/* Store a wan_vlan_* parameter and apply it at once (rtnl, flows
++ * flushed by the reconcile when anything changes).
++ */
++static void ppe_wan_vlan_store(unsigned int *param, unsigned int v, const char *name)
++{
+ 	rtnl_lock();
+ 	mutex_lock(&ppe_vlan_lock);
+-	WRITE_ONCE(ppe_wan_vlan_param, v);
++	WRITE_ONCE(*param, v);
+ 	/* Not yet probed (module options): applied with the first reconcile. */
+ 	if (ppe_vlan.ppe_dev) {
+ 		cancel_delayed_work(&ppe_vlan.work);
+ 		ppe_vlan_reconcile();
+-		pr_info("qcom_ppe: wan_vlan_offload set to %#x, applied %#x\n", v,
+-			ppe_vlan.applied ? ppe_vlan.wan_opts : 0);
++		pr_info("qcom_ppe: %s set to %u: wan_vlan_offload %#x applied %#x, phase B step %d\n",
++			name, v, READ_ONCE(ppe_wan_vlan_param),
++			ppe_vlan.applied ? ppe_vlan.wan_opts : 0, ppe_vlan.b_step);
+ 	}
+ 	mutex_unlock(&ppe_vlan_lock);
+ 	rtnl_unlock();
++}
++
++static int ppe_wan_vlan_param_set(const char *val, const struct kernel_param *kp)
++{
++	unsigned int v;
++	int ret;
+ 
++	ret = kstrtouint(val, 0, &v);
++	if (ret)
++		return ret;
++	/* 0, 1 = A, 5 = A + S inserts, 2 = A + B (S inserts implied). */
++	if (v != 0 && v != PPE_WAN_VLAN_A && v != PPE_WAN_VLAN_B &&
++	    v != (PPE_WAN_VLAN_A | PPE_WAN_VLAN_S_ALL))
++		return -EINVAL;
++
++	ppe_wan_vlan_store(&ppe_wan_vlan_param, v, "wan_vlan_offload");
+ 	return 0;
+ }
+ 
+@@ -1000,7 +1387,34 @@ static const struct kernel_param_ops ppe
+ };
+ module_param_cb(wan_vlan_offload, &ppe_wan_vlan_param_ops, &ppe_wan_vlan_param, 0644);
+ MODULE_PARM_DESC(wan_vlan_offload,
+-		 "Tagged WAN (wan.N on a tag_8021q user port) in hardware: 0 off (default), 1 LAN -> wan.N, 5 = 1 + S-tag inserts for the other DSA egress; applied when written, hardware flows flushed");
++		 "Tagged WAN (wan.N on a tag_8021q user port) in hardware: 0 off (default), 1 LAN -> wan.N, 5 = 1 + S-tag inserts for the other DSA egress, 2 = both directions (wan.N -> LAN too); applied when written, hardware flows flushed");
++
++static int ppe_wan_vlan_b_param_set(const char *val, const struct kernel_param *kp)
++{
++	unsigned int v, max = kp->arg == &ppe_wan_vlan_b_stop ? PPE_VLAN_B_STEPS - 1 : 1;
++	int ret;
++
++	ret = kstrtouint(val, 0, &v);
++	if (ret)
++		return ret;
++	if (v > max)
++		return -EINVAL;
++
++	ppe_wan_vlan_store(kp->arg, v, kp->arg == &ppe_wan_vlan_b_stop ?
++			   "wan_vlan_b_stop" : "wan_vlan_b_cpu");
++	return 0;
++}
++
++static const struct kernel_param_ops ppe_wan_vlan_b_param_ops = {
++	.set = ppe_wan_vlan_b_param_set,
++	.get = param_get_uint,
++};
++module_param_cb(wan_vlan_b_stop, &ppe_wan_vlan_b_param_ops, &ppe_wan_vlan_b_stop, 0644);
++MODULE_PARM_DESC(wan_vlan_b_stop,
++		 "Test: with wan_vlan_offload=2, write phase B only up to this step (1..5), 0 all (default)");
++module_param_cb(wan_vlan_b_cpu, &ppe_wan_vlan_b_param_ops, &ppe_wan_vlan_b_cpu, 0644);
++MODULE_PARM_DESC(wan_vlan_b_cpu,
++		 "Test: phase B CPU port egress: 0 S-VLAN type only (default), 1 also both tags tagged in port mode");
+ 
+ static int ppe_vlan_param_get(char *buf, const struct kernel_param *kp)
+ {
+@@ -1023,8 +1437,6 @@ MODULE_PARM_DESC(vlan_xlt,
+  * entries are printed too. MAC words are masked.
+  */
+ 
+-/* Physical base of the PPE register space, for the absolute addresses. */
+-static resource_size_t ppe_vlan_phys;
+ 
+ static void ppe_vlan_dbg_words(struct seq_file *seq, u32 addr, int words,
+ 			       bool mask_mac)
+@@ -1152,6 +1564,20 @@ static int ppe_vlan_wan_dbg_show(struct
+ 	if (ppe_vlan.applied && ppe_vlan.wan_opts)
+ 		seq_printf(seq, "written eg-tpid %#010x port %u eg-vlan %#x\n",
+ 			   ppe_vlan.wan_eg_tpid, ppe_vlan.port, ppe_vlan.wan_port_eg);
++	seq_printf(seq, "phase-b step %d of %d b_stop %u b_cpu %u (parameters %u %u)%s%s\n",
++		   ppe_vlan.applied ? ppe_vlan.b_step : 0, PPE_VLAN_B_STEPS, ppe_vlan.b_stop,
++		   ppe_vlan.b_cpu, READ_ONCE(ppe_wan_vlan_b_stop), READ_ONCE(ppe_wan_vlan_b_cpu),
++		   ppe_vlan.applied && ppe_vlan.b_skip ? " not written: " : "",
++		   ppe_vlan.applied && ppe_vlan.b_skip ? ppe_vlan.b_skip : "");
++	for (i = 0; ppe_vlan.applied && i < ppe_vlan.n_b_regs; i++)
++		seq_printf(seq, "phase-b written %08llx %#010x\n",
++			   (unsigned long long)(ppe_vlan_phys + ppe_vlan.b_regs[i].addr),
++			   ppe_vlan.b_regs[i].val);
++	if (ppe_vlan.b_fail.step)
++		seq_printf(seq, "phase-b last read-back failure: step %d %08llx read %#010x expected %#010x\n",
++			   ppe_vlan.b_fail.step,
++			   (unsigned long long)(ppe_vlan_phys + ppe_vlan.b_fail.addr),
++			   ppe_vlan.b_fail.read, ppe_vlan.b_fail.want);
+ 	for (i = 0; i < ppe_vlan.n_saved; i++) {
+ 		const struct ppe_vlan_saved *sv = &ppe_vlan.saved[i];
+ 
+@@ -1173,6 +1599,22 @@ static int ppe_vlan_wan_dbg_show(struct
+ 			   PPE_IN_L3_IF_TBL_WORDS, false);
+ 	ppe_vlan_dbg_table(seq, "eg-l3-if wan.N", PPE_EG_L3_IF_TBL_ADDR,
+ 			   PPE_EG_L3_IF_TBL_INC, PPE_VLAN_WAN_L3_IF, 1, 3, true);
++	ppe_vlan_dbg_table(seq, "tpid tpr", PPE_TPR_VLAN_TPID_ADDR, 4, 0, 1, 1, false);
++	ppe_vlan_dbg_table(seq, "xlt-rule c-key", PPE_XLT_RULE_TBL_ADDR,
++			   PPE_XLT_RULE_TBL_INC, PPE_VLAN_RULE_BASE,
++			   PPE_VLAN_MAX_MAPS, PPE_XLT_RULE_TBL_WORDS, false);
++	ppe_vlan_dbg_table(seq, "xlt-rule s-key", PPE_XLT_RULE_TBL_ADDR,
++			   PPE_XLT_RULE_TBL_INC, PPE_VLAN_SRULE_BASE,
++			   PPE_VLAN_MAX_MAPS + 1, PPE_XLT_RULE_TBL_WORDS, false);
++	ppe_vlan_dbg_table(seq, "xlt-action s-key", PPE_XLT_ACTION_TBL_ADDR,
++			   PPE_XLT_ACTION_TBL_INC, PPE_VLAN_SRULE_BASE,
++			   PPE_VLAN_MAX_MAPS + 1, PPE_XLT_ACTION_TBL_WORDS, false);
++	ppe_vlan_dbg_table(seq, "vsi wan.N", PPE_VSI_TBL_ADDR, PPE_VSI_TBL_INC,
++			   PPE_VLAN_WAN_VSI, 1, 2, false);
++	ppe_vlan_dbg_table(seq, "eg-vsi-tag wan.N", PPE_EG_VSI_TAG_ADDR, PPE_EG_VSI_TAG_INC,
++			   PPE_VLAN_WAN_VSI, 1, 1, false);
++	ppe_vlan_dbg_table(seq, "l3-vsi wan.N", PPE_L3_VSI_ADDR, PPE_L3_VSI_INC,
++			   PPE_VLAN_WAN_VSI, 1, 1, false);
+ 	mutex_unlock(&ppe_vlan_lock);
+ 
+ 	return 0;
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_vlan.h
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_vlan.h
+@@ -26,11 +26,13 @@ int ppe_vlan_l3_if_get(const struct net_
+ 
+ /* qcom_ppe.wan_vlan_offload bits */
+ #define PPE_WAN_VLAN_A		BIT(0)	/* LAN -> wan.N in hardware */
++#define PPE_WAN_VLAN_B		BIT(1)	/* wan.N -> LAN in hardware */
+ #define PPE_WAN_VLAN_S_ALL	BIT(2)	/* other DSA egress: S insert, no C */
+ 
+ unsigned int ppe_vlan_wan_opts(void);
+ int ppe_vlan_wan_vlan_get(const struct net_device *dev, u16 vid, u32 *l3_if,
+ 			  u8 *mac, u16 *svid);
++int ppe_vlan_wan_in_get(const struct net_device *dev, u16 vid, u32 *l3_if);
+ 
+ void ppe_vlan_init(struct ppe_device *ppe_dev);
+ void ppe_vlan_exit(struct ppe_device *ppe_dev);
